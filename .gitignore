@@ -1,0 +1,27 @@
+# Python virtual environment & cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Google Drive OAuth secrets & tokens (KHÔNG commit!)
+credentials.json
+token.json
+client_secret_*.json
+
+# Downloaded models & temporary data
+models/
+drive_downloads/
+test_workspace/
+.cache/
+
+# Processing reports & logs
+processing_report*.csv
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini

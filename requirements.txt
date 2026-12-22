@@ -1,0 +1,32 @@
+# Core image processing & scientific stack (Python 3.10 - 3.13)
+Pillow>=10.4.0
+numpy>=1.26.0
+scipy>=1.13.0
+opencv-python-headless>=4.10.0
+
+# Background removal & matting (ONNX Runtime CPU by default)
+rembg>=2.0.60
+onnxruntime>=1.19.0
+PyMatting>=1.1.12
+
+# Configuration, CLI progress & model download helpers
+PyYAML>=6.0.1
+tqdm>=4.66.0
+requests>=2.32.0
+huggingface_hub>=0.24.0
+
+# Google Drive API v3 (OAuth2)
+google-api-python-client>=2.140.0
+google-auth-httplib2>=0.2.0
+google-auth-oauthlib>=1.2.1
+
+# Simple Web UI
+streamlit>=1.38.0
+
+# --- Tùy chọn GPU NVIDIA (CUDA) ---
+# Nếu máy có GPU NVIDIA hỗ trợ CUDA, gỡ onnxruntime CPU và cài bản GPU:
+#   pip uninstall -y onnxruntime
+#   pip install onnxruntime-gpu>=1.19.0
+#
+# Hoặc nếu dùng PyTorch / Real-ESRGAN bản PyTorch:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121

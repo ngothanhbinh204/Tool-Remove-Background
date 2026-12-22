@@ -1,0 +1,144 @@
+# ==============================================================================
+# CẤU HÌNH PIPELINE XỬ LÝ ẢNH SẢN PHẨM MỸ PHẨM / NAIL HÀNG LOẠT
+# ==============================================================================
+
+input:
+  # Chế độ nguồn: "local" (thư mục máy / Drive for Desktop) hoặc "drive" (Google Drive API v3)
+  mode: "local"
+  # Đường dẫn thư mục cha khi mode = "local"
+  local_root: "./sample_data"
+  # URL hoặc Folder ID của thư mục cha trên Google Drive khi mode = "drive"
+  drive_folder_url: ""
+  # Thư mục lưu tạm ảnh tải về từ Google Drive (giữ nguyên cấu trúc con)
+  drive_download_dir: "./drive_downloads"
+  # Tên thư mục chứa ảnh gốc bên trong mỗi mã sản phẩm
+  raw_folder_name: "_raw_original"
+  # Nếu không tìm thấy thư mục `_raw_original`, tự động quét trực tiếp các thư mục chứa ảnh
+  # (hữu ích khi chọn thẳng 1 thư mục sản phẩm để test nhanh hoặc cấu trúc phẳng không có `_raw_original`)
+  allow_direct_folder_fallback: true
+  # Các phần mở rộng file ảnh hợp lệ (tự động bỏ qua expected_files.txt và file rác)
+  allowed_extensions:
+    - ".jpg"
+    - ".jpeg"
+    - ".png"
+    - ".webp"
+  # Kiểm tra và bỏ qua ảnh trùng lặp hoàn toàn trong cùng _raw_original bằng MD5
+  deduplicate_md5: true
+
+drive:
+  # File OAuth2 client tải từ Google Cloud Console
+  credentials_file: "credentials.json"
+  # File token tự động sinh ra sau lần đăng nhập Google đầu tiên
+  token_file: "token.json"
+  # Quyền truy cập mặc định chỉ đọc. Đổi sang "https://www.googleapis.com/auth/drive" nếu bật upload_outputs
+  scopes:
+    - "https://www.googleapis.com/auth/drive.readonly"
+  # Số lần thử lại khi mạng chập chờn hoặc gặp HTTP 429/5xx
+  max_retries: 3
+  # Kích thước chunk khi tải file (MB)
+  chunk_size_mb: 8
+  # Tự động upload _output_web và _output_social ngược lên Google Drive (cần scope drive)
+  upload_outputs: false
+
+background_removal:
+  # Sai số tối đa cho phép so với #FFFFFF (255, 255, 255) ở 4 góc và viền
+  white_bg_tolerance: 3
+  # Kích thước ô vuông mỗi góc (pixel) dùng để kiểm tra nền trắng
+  white_bg_corner_size: 12
+  # Độ dày dải viền 4 cạnh (pixel) dùng để kiểm tra nền trắng
+  white_bg_border_width: 4
+  # Tỷ lệ pixel phải đạt chuẩn trắng (0.98 = 98%)
+  white_bg_min_fraction: 0.98
+  # Ngưỡng chênh lệch so với 255 để tách bounding box chủ thể khi bỏ qua tách nền trắng
+  white_bg_subject_threshold: 8
+
+  # Model tách nền chính (ưu tiên độ chính xác cao cho mỹ phẩm / móng tay)
+  # Gợi ý: "birefnet-general" (rất nét, ~970MB) | "birefnet-general-lite" | "isnet-general-use" (~176MB) | "bria-rmbg"
+  primary_model: "birefnet-general"
+  # Danh sách model dự phòng nếu model chính không tải/chạy được
+  fallback_models:
+    - "birefnet-general-lite"
+    - "isnet-general-use"
+    - "u2net"
+
+  # Alpha Matting (PyMatting) giúp giữ chi tiết mảnh & chủ thể màu trắng
+  alpha_matting: true
+  alpha_matting_foreground_threshold: 240
+  alpha_matting_background_threshold: 15
+  alpha_matting_erode_size: 8
+
+  # Khử viền màu (Edge Decontamination) để tránh viền đen/xám quanh hũ trắng mờ / móng trắng
+  edge_decontamination: true
+  # Ngưỡng alpha (0..255) để tính bounding box chủ thể sạch nhiễu
+  alpha_threshold_bbox: 12
+
+placement:
+  # Kích thước đầu ra vuông 1:1 (1080, 1200, 1440...)
+  canvas_size: 1080
+  # Màu nền canvas chuẩn trắng tinh #FFFFFF
+  background_color: [255, 255, 255]
+  # Khoảng trắng lề mỗi cạnh cho sản phẩm độc lập không chạm cạnh (12%)
+  padding_ratio: 0.12
+  # Khoảng cách tối đa tính là chạm cạnh (tỷ lệ theo chiều rộng/cao ảnh gốc)
+  edge_touch_margin_ratio: 0.008
+  # Chiều dài tối thiểu phần chủ thể chạm cạnh (3% chiều dài cạnh) để loại bỏ nhiễu lẻ
+  edge_touch_min_span_ratio: 0.03
+
+  # Bóng đổ tiếp xúc mềm (Soft Contact Shadow) cho sản phẩm độc lập (Case 2)
+  contact_shadow_enabled: true
+  contact_shadow_opacity: 0.16
+  contact_shadow_blur_ratio: 0.025
+  contact_shadow_height_ratio: 0.038
+
+upscale_sharpen:
+  # Bật/tắt AI Upscale (tắt nhanh nếu chạy CPU muốn tốc độ cao)
+  enable_ai_upscale: true
+  # Backend upscale: "onnx" (Real-ESRGAN ONNX) | "ncnn" (realesrgan-ncnn-vulkan) | "lanczos"
+  upscale_backend: "onnx"
+  onnx_model_name: "RealESRGAN_x4plus"
+  # Hoặc trỏ trực tiếp tới file .onnx có sẵn trên máy (để trống nếu dùng onnx_model_dir)
+  onnx_model_path: ""
+  onnx_model_dir: "./models"
+  # URL tải model ONNX tự động (hỗ trợ mirror; nếu offline/lỗi sẽ fallback an toàn sang Lanczos)
+  onnx_model_url: "https://huggingface.co/axolotl-ai-cloud/realesrgan-onnx/resolve/main/RealESRGAN_x4plus.onnx"
+  onnx_tile_size: 256
+  onnx_tile_pad: 16
+  # Đường dẫn binary ncnn nếu chọn upscale_backend = "ncnn"
+  ncnn_binary_path: "realesrgan-ncnn-vulkan"
+  # Chỉ kích hoạt upscale nếu kích thước đích lớn hơn > 1.05x kích thước chủ thể gốc
+  upscale_min_trigger_ratio: 1.05
+
+  # Làm nét nhẹ sau khi resize để chữ in trên bao bì sắc nét
+  unsharp_mask_enabled: true
+  unsharp_radius: 1.0
+  unsharp_percent: 65
+  unsharp_threshold: 3
+
+export:
+  # Tự động xóa hậu tố cuối tên file gốc (không phân biệt hoa/thường), VD: hero-raw.jpg -> hero
+  strip_suffix_pattern: "-raw"
+
+  # Phiên bản Web (nhẹ, tối ưu SEO & tốc độ tải)
+  web_folder_name: "_output_web"
+  web_quality: 88
+  web_max_kb: 150
+  web_min_quality: 72
+
+  # Phiên bản Social / In ấn nhẹ (chất lượng cao, không chroma subsampling)
+  social_folder_name: "_output_social"
+  social_quality: 95
+  social_subsampling: 0
+
+execution:
+  # Dry-run: chỉ chạy thử N thư mục sản phẩm đầu tiên để kiểm tra chất lượng
+  dry_run: false
+  dry_run_folder_limit: 1
+  # Resume: bỏ qua các ảnh đã có đủ file đầu ra hợp lệ trong _output_web và _output_social
+  resume: true
+  # File báo cáo CSV (UTF-8 BOM để Excel mở chuẩn tiếng Việt)
+  report_path: "processing_report.csv"
+
+  # Ngưỡng cảnh báo đưa vào cột warnings của báo cáo
+  min_subject_area_warning_ratio: 0.02
+  max_subject_area_warning_ratio: 0.96
+  high_upscale_warning_factor: 2.5
