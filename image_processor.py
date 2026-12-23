@@ -157,23 +157,47 @@ def extract_white_bg_alpha(rgb_np: np.ndarray, threshold: int = 8) -> np.ndarray
     return filtered if np.any(filtered > 0) else cleaned
 
 
+def normalize_output_format(fmt: Any) -> str:
+    """Chuẩn hóa tùy chọn định dạng đầu ra về 'both' | 'jpg' | 'webp'."""
+    val = str(fmt or "both").strip().lower()
+    if val in ("jpg", "jpeg", "social"):
+        return "jpg"
+    if val in ("webp", "web"):
+        return "webp"
+    return "both"
+
+
 def classify_background_branch(
     rgb_np: np.ndarray,
     cfg: dict[str, Any] | None = None,
 ) -> tuple[str, list[int], np.ndarray]:
-    """Phân loại nền ảnh thành 3 nhánh tách biệt:
+    """Phân loại nền ảnh thông minh thành 5 nhóm:
 
-    1. `true_dark_bg`      : Nền tối đen thực sự (>= 3/4 góc V<=65, dải viền 5% có
-                             >=70% pixel V<=75 và median V<=60) -> đủ điều kiện Keep Dark BG.
-    2. `light_gray_studio` : Nền xám studio (>= 2 góc, ưu tiên 2 góc trên, V>=135, S<=30,
-                             std<=18, đồng nhất LAB ΔE<=25) -> tách nền #FFFFFF + Hand Protection.
-    3. `other_complex`     : Mọi trường hợp còn lại (nền màu, gradient mạnh, che nhiều góc)
-                             -> LUÔN tách nền #FFFFFF (tự gộp u2net_human_seg nếu thấy vùng da >= 5%).
+    1. `pure_white`            : Đã là nền trắng tinh #FFFFFF (RGB tolerance <= 3 ở 4 góc & viền).
+    2. `true_dark_bg`          : Nền tối đen thực sự (>= 3/4 góc V<=65, dải viền 5% có
+                                 >=70% pixel V<=75 và median V<=60) -> đủ điều kiện Keep Dark BG.
+    3. `hard_shadow_bg`        : Nền trung tính/sáng có bóng đổ đậm 2 cực (L>=200 cạnh mảng
+                                 bóng ΔL>=45 chiếm >=8% vùng viền) -> Center-Crop 1:1.
+    4. `lifestyle_or_cluttered`: Nền nhiều vật thể/màu sắc/bokeh (cụm màu chủ đạo LAB ΔE<=18
+                                 < 75% hoặc Canny/Laplacian cao) -> Center-Crop 1:1.
+    5. `uniform_solid_bg`      : Nền 1 màu phẳng không phải trắng (xám studio kèm
+                                 `qualifying_corners`, hoặc nền màu trơn với `corners=[]`)
+                                 -> chạy pipeline tách nền sang #FFFFFF.
 
     Trả về: (branch_name, qualifying_corner_indices, median_bg_lab)
     """
     cfg = cfg or {}
-    # Ngưỡng Nhánh 1 — true_dark_bg
+    # Ngưỡng 1 — pure_white
+    if is_pure_white_background(
+        rgb_np,
+        tolerance=int(cfg.get("white_bg_tolerance", 3)),
+        corner_size=int(cfg.get("white_bg_corner_size", 12)),
+        border_width=int(cfg.get("white_bg_border_width", 4)),
+        min_fraction=float(cfg.get("white_bg_min_fraction", 0.98)),
+    ):
+        return "pure_white", [], np.array([255.0, 128.0, 128.0], dtype=np.float32)
+
+    # Ngưỡng 2 — true_dark_bg
     dark_min_corners = int(cfg.get("dark_bg_min_corners", 3))
     dark_corner_max_v = float(cfg.get("dark_bg_corner_max_v", 65.0))
     dark_border_ratio = float(cfg.get("dark_bg_border_width_ratio", 0.05))
@@ -181,8 +205,23 @@ def classify_background_branch(
     dark_border_min_frac = float(cfg.get("dark_bg_border_min_fraction", 0.70))
     dark_border_median_max_v = float(cfg.get("dark_bg_border_median_max_v", 60.0))
 
-    # Ngưỡng Nhánh 2 — light_gray_studio
-    min_v = float(cfg.get("gray_bg_min_v", 135.0))
+    # Ngưỡng 3 — hard_shadow_bg
+    border_analysis_ratio = float(cfg.get("border_analysis_ratio", 0.12))
+    hard_shadow_max_s = float(cfg.get("hard_shadow_max_s", 30.0))
+    hard_shadow_min_neutral_ratio = float(cfg.get("hard_shadow_min_neutral_ratio", 0.65))
+    hard_shadow_bright_min_l = float(cfg.get("hard_shadow_bright_min_l", 200.0))
+    hard_shadow_bright_min_ratio = float(cfg.get("hard_shadow_bright_min_ratio", 0.20))
+    hard_shadow_min_delta_l = float(cfg.get("hard_shadow_min_delta_l", 45.0))
+    hard_shadow_min_area_ratio = float(cfg.get("hard_shadow_min_area_ratio", 0.08))
+
+    # Ngưỡng 4 — lifestyle_or_cluttered
+    cluster_lab_de = float(cfg.get("lifestyle_cluster_lab_de", 18.0))
+    min_dom_ratio = float(cfg.get("lifestyle_min_dominant_cluster_ratio", 0.75))
+    max_canny_density = float(cfg.get("lifestyle_max_canny_density", 0.05))
+    max_laplacian_var = float(cfg.get("lifestyle_max_laplacian_var", 150.0))
+
+    # Ngưỡng 5 — uniform_solid_bg (ưu tiên phát hiện góc xám sáng studio, V >= 155)
+    min_v = float(cfg.get("gray_bg_min_v", 155.0))
     max_s = float(cfg.get("gray_bg_max_s", 30.0))
     max_std = float(cfg.get("gray_bg_max_std", 18.0))
     max_de = float(cfg.get("gray_bg_max_de", 25.0))
@@ -190,7 +229,7 @@ def classify_background_branch(
 
     h, w = rgb_np.shape[:2]
     if h < 16 or w < 16:
-        return "other_complex", [], np.zeros(3, dtype=np.float32)
+        return "uniform_solid_bg", [], np.zeros(3, dtype=np.float32)
 
     cs = max(12, min(40, h // 20, w // 20))
     corners = [
@@ -216,17 +255,16 @@ def classify_background_branch(
             lab_p = cv2.cvtColor(patch, cv2.COLOR_RGB2LAB).astype(np.float32)
             gray_candidates[idx] = np.median(lab_p.reshape(-1, 3), axis=0)
 
-    # --- NHÁNH 1: true_dark_bg (điều kiện chặt) ---
+    # --- NHÁNH 2: true_dark_bg (điều kiện chặt, kiểm tra trước lifestyle/hard_shadow) ---
     if dark_corner_count >= dark_min_corners:
-        bw = max(4, int(round(min(h, w) * dark_border_ratio)))
-        bw = min(bw, h // 4, w // 4)
-        # Dùng kênh V = max(R, G, B) trực tiếp để không tốn RAM convert HSV toàn ảnh
+        bw_dark = max(4, int(round(min(h, w) * dark_border_ratio)))
+        bw_dark = min(bw_dark, h // 4, w // 4)
         border_v = np.concatenate(
             [
-                np.max(rgb_np[:bw, :], axis=-1).ravel(),
-                np.max(rgb_np[h - bw :, :], axis=-1).ravel(),
-                np.max(rgb_np[bw : h - bw, :bw], axis=-1).ravel(),
-                np.max(rgb_np[bw : h - bw, w - bw :], axis=-1).ravel(),
+                np.max(rgb_np[:bw_dark, :], axis=-1).ravel(),
+                np.max(rgb_np[h - bw_dark :, :], axis=-1).ravel(),
+                np.max(rgb_np[bw_dark : h - bw_dark, :bw_dark], axis=-1).ravel(),
+                np.max(rgb_np[bw_dark : h - bw_dark, w - bw_dark :], axis=-1).ravel(),
             ]
         )
         dark_border_frac = float(np.mean(border_v <= dark_border_pixel_max_v))
@@ -234,7 +272,126 @@ def classify_background_branch(
         if dark_border_frac >= dark_border_min_frac and dark_border_med <= dark_border_median_max_v:
             return "true_dark_bg", [], np.zeros(3, dtype=np.float32)
 
-    # --- NHÁNH 2: light_gray_studio (ưu tiên cụm có 2 góc trên 0, 1) ---
+    # --- PHÂN TÍCH DẢI VIỀN 4 CẠNH (<= 512px để scale-invariant & tiết kiệm RAM) ---
+    max_dim = max(h, w)
+    if max_dim > 512:
+        scale_s = 512.0 / float(max_dim)
+        small_rgb = cv2.resize(
+            rgb_np,
+            (max(16, int(round(w * scale_s))), max(16, int(round(h * scale_s)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        small_rgb = rgb_np
+
+    sh, sw = small_rgb.shape[:2]
+    bw = max(8, int(round(min(sh, sw) * border_analysis_ratio)))
+    bw = min(bw, sh // 3, sw // 3)
+    border_mask = np.zeros((sh, sw), dtype=bool)
+    border_mask[:bw, :] = True
+    border_mask[sh - bw :, :] = True
+    border_mask[:, :bw] = True
+    border_mask[:, sw - bw :] = True
+
+    skin_mask = detect_skin_mask(small_rgb)
+    skin_dil_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    skin_excl = cv2.dilate(skin_mask.astype(np.uint8) * 255, skin_dil_kernel) > 0
+    bg_mask = border_mask & (~skin_excl)
+    if int(np.sum(bg_mask)) < 50:
+        bg_mask = border_mask
+
+    lab = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    hsv = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2HSV)
+    gray = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2GRAY)
+    blur = cv2.GaussianBlur(gray, (3, 3), 0)
+
+    erode_k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    edge_eval_mask = cv2.erode(bg_mask.astype(np.uint8) * 255, erode_k5) > 0
+    if int(np.sum(edge_eval_mask)) < 50:
+        edge_eval_mask = bg_mask
+
+    canny_edges = cv2.Canny(blur, 50, 150) > 0
+    canny_density = float(np.mean(canny_edges[edge_eval_mask]))
+    lap = cv2.Laplacian(blur, cv2.CV_64F)
+    lap_var = float(np.var(lap[edge_eval_mask]))
+
+    bg_lab_pts = lab[bg_mask]
+    q = (bg_lab_pts // 16.0).astype(np.int32)
+    keys = q[:, 0] * 256 + q[:, 1] * 16 + q[:, 2]
+    vals, cnts = np.unique(keys, return_counts=True)
+    top_key = vals[int(np.argmax(cnts))]
+    dominant_center = np.median(bg_lab_pts[keys == top_key], axis=0).astype(np.float32)
+    dominant_ratio = float(
+        np.mean(np.linalg.norm(bg_lab_pts - dominant_center, axis=1) <= cluster_lab_de)
+    )
+
+    bg_count = float(max(1, int(np.sum(bg_mask))))
+
+    # --- NHÁNH 3: hard_shadow_bg (kiểm tra trước lifestyle_or_cluttered) ---
+    neutral_mask = bg_mask & (hsv[:, :, 1] <= hard_shadow_max_s)
+    neutral_count = int(np.sum(neutral_mask))
+    neutral_ratio = float(neutral_count) / bg_count
+
+    if (
+        neutral_ratio >= hard_shadow_min_neutral_ratio
+        and neutral_count >= 50
+        and canny_density < max(max_canny_density * 1.6, 0.08)
+    ):
+        l_vals = lab[neutral_mask, 0]
+        bright_px = l_vals >= hard_shadow_bright_min_l
+        if float(np.mean(bright_px)) >= hard_shadow_bright_min_ratio:
+            bright_ref_l = float(np.median(l_vals[bright_px]))
+            shadow_thresh = bright_ref_l - hard_shadow_min_delta_l
+            shadow_px = l_vals <= shadow_thresh
+            shadow_area_ratio = float(np.sum(shadow_px)) / bg_count
+
+            if shadow_area_ratio >= hard_shadow_min_area_ratio:
+                l_u8 = np.clip(l_vals, 0, 255).astype(np.uint8)
+                otsu_t, _ = cv2.threshold(l_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                g0 = l_vals[l_u8 <= otsu_t]
+                g1 = l_vals[l_u8 > otsu_t]
+                is_bimodal = (
+                    g0.size > 0
+                    and g1.size > 0
+                    and float(np.mean(g1) - np.mean(g0)) >= hard_shadow_min_delta_l * 0.85
+                )
+                if is_bimodal:
+                    bright_map = np.zeros((sh, sw), dtype=np.uint8)
+                    shadow_map = np.zeros((sh, sw), dtype=np.uint8)
+                    bright_map[neutral_mask] = (bright_px.astype(np.uint8) * 255)
+                    shadow_map[neutral_mask] = (shadow_px.astype(np.uint8) * 255)
+                    adj_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+                    bright_dil = cv2.dilate(bright_map, adj_kernel)
+                    if bool(np.any((bright_dil > 0) & (shadow_map > 0))):
+                        return "hard_shadow_bg", [], np.zeros(3, dtype=np.float32)
+
+    # --- NHÁNH 4: lifestyle_or_cluttered ---
+    if (
+        dominant_ratio < min_dom_ratio
+        or canny_density > max_canny_density
+        or lap_var > max_laplacian_var
+    ):
+        return "lifestyle_or_cluttered", [], np.zeros(3, dtype=np.float32)
+
+    # --- NHÁNH 4b: moody_closeup_bg (nền trung tính xám đậm 65 < V < 155 + chụp cận bàn tay) ---
+    if bool(cfg.get("auto_skip_tight_gaps_moody_bg", True)):
+        bg_med_v = float(np.median(hsv[bg_mask, 2]))
+        bg_med_s = float(np.median(hsv[bg_mask, 1]))
+        skin_area_ratio = float(np.mean(skin_mask))
+        fg_est_ratio = float(np.mean(np.linalg.norm(lab - dominant_center, axis=-1) > cluster_lab_de))
+        subject_est_ratio = max(skin_area_ratio, fg_est_ratio)
+        moody_max_s = float(cfg.get("moody_bg_max_s", 45.0))
+        moody_min_subj = float(cfg.get("moody_bg_min_subject_ratio", 0.45))
+        moody_min_skin = float(cfg.get("moody_bg_min_skin_ratio", 0.10))
+        if (
+            dark_corner_max_v < bg_med_v < min_v
+            and bg_med_s <= moody_max_s
+            and skin_area_ratio >= moody_min_skin
+            and subject_est_ratio >= moody_min_subj
+        ):
+            return "moody_closeup_bg", [], np.zeros(3, dtype=np.float32)
+
+    # --- NHÁNH 5: uniform_solid_bg (ưu tiên phát hiện cụm >= 2 góc xám studio) ---
     if len(gray_candidates) >= min_corners:
         from itertools import combinations
 
@@ -267,10 +424,230 @@ def classify_background_branch(
             median_bg_lab = np.median(
                 np.stack([gray_candidates[i] for i in best_cluster], axis=0), axis=0
             ).astype(np.float32)
-            return "light_gray_studio", best_cluster, median_bg_lab
+            return "uniform_solid_bg", best_cluster, median_bg_lab
 
-    # --- NHÁNH 3: other_complex (KHÔNG bao giờ bỏ qua tách nền) ---
-    return "other_complex", [], np.zeros(3, dtype=np.float32)
+    return "uniform_solid_bg", [], dominant_center
+
+
+def fill_small_holes(alpha_u8: np.ndarray, max_hole_area_ratio: float = 0.0005) -> np.ndarray:
+    """Chỉ lấp các lỗ nhỏ li ti (< max_hole_area_ratio diện tích ảnh) trong mask.
+
+    Tránh dùng binary_fill_holes toàn cục làm lấp mất các khe nền hẹp giữa các ngón tay.
+    """
+    from scipy.ndimage import binary_fill_holes
+
+    h, w = alpha_u8.shape[:2]
+    fg_bin = alpha_u8 >= 128
+    filled = binary_fill_holes(fg_bin)
+    all_holes = filled & (~fg_bin)
+    if not np.any(all_holes):
+        return alpha_u8
+
+    max_hole_px = max(1, int(h * w * max_hole_area_ratio))
+    n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(
+        all_holes.astype(np.uint8), connectivity=8
+    )
+    out = alpha_u8
+    copied = False
+    for lbl in range(1, n_cc):
+        if int(cc_stats[lbl, cv2.CC_STAT_AREA]) < max_hole_px:
+            if not copied:
+                out = alpha_u8.copy()
+                copied = True
+            out[cc_labels == lbl] = 255
+    return out
+
+
+def restore_finger_gap_background(
+    rgb_np: np.ndarray,
+    alpha_u8: np.ndarray,
+    alpha_product_u8: np.ndarray,
+    skin_mask: np.ndarray,
+    bg_lab: np.ndarray,
+    lab_de_tol: float = 18.0,
+    prod_alpha_max: float = 0.35,
+) -> tuple[np.ndarray, int]:
+    """Khôi phục khe nền xám/tối bị kẹt giữa các ngón tay sau khi gộp mask cứu hộ.
+
+    Ép alpha = 0 cho mọi pixel đồng thời thỏa mãn:
+    (a) màu gần trùng màu nền chủ đạo ở 4 góc (ΔE <= lab_de_tol trong LAB),
+    (b) không thuộc vùng màu da (skin_mask == False),
+    (c) model chính (alpha_product) đã đánh dấu là nền (alpha_product < prod_alpha_max).
+    """
+    h, w = rgb_np.shape[:2]
+    if bg_lab is None or float(np.linalg.norm(bg_lab)) < 1e-3:
+        cs = max(12, min(40, h // 20, w // 20))
+        corner_patches = [
+            rgb_np[:cs, :cs],
+            rgb_np[:cs, w - cs :],
+            rgb_np[h - cs :, :cs],
+            rgb_np[h - cs :, w - cs :],
+        ]
+        lab_pts = np.concatenate(
+            [
+                cv2.cvtColor(p, cv2.COLOR_RGB2LAB).astype(np.float32).reshape(-1, 3)
+                for p in corner_patches
+            ],
+            axis=0,
+        )
+        q = (lab_pts // 16.0).astype(np.int32)
+        keys = q[:, 0] * 256 + q[:, 1] * 16 + q[:, 2]
+        vals, cnts = np.unique(keys, return_counts=True)
+        top_key = vals[int(np.argmax(cnts))]
+        bg_lab_ref = np.median(lab_pts[keys == top_key], axis=0).astype(np.float32)
+    else:
+        bg_lab_ref = np.asarray(bg_lab, dtype=np.float32).reshape(3)
+
+    lab = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2LAB).astype(np.float32)
+    de = np.linalg.norm(lab - bg_lab_ref, axis=-1)
+    prod_thresh = int(round(prod_alpha_max * 255.0))
+    gap_mask = (
+        (alpha_u8 > 0)
+        & (de <= float(lab_de_tol))
+        & (~skin_mask)
+        & (alpha_product_u8 < prod_thresh)
+    )
+    count = int(np.sum(gap_mask))
+    if count == 0:
+        return alpha_u8, 0
+    out = alpha_u8.copy()
+    out[gap_mask] = 0
+    return out, count
+
+
+def has_detached_top_edge_object(
+    alpha_np: np.ndarray,
+    alpha_threshold: int = 12,
+    edge_touch_margin_ratio: float = 0.008,
+    min_area_ratio: float = 0.003,
+) -> bool:
+    """Phát hiện vật thể phụ tách rời chạm mép trên (như chai/lọ nền góc trên ảnh cận cảnh tay)."""
+    h, w = alpha_np.shape[:2]
+    fg = (alpha_np >= alpha_threshold).astype(np.uint8)
+    n_cc, _, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+    min_area = max(64, int(h * w * min_area_ratio))
+    top_margin = max(2, int(round(h * edge_touch_margin_ratio)))
+
+    sig_top_ys: list[int] = []
+    for lbl in range(1, n_cc):
+        if int(stats[lbl, cv2.CC_STAT_AREA]) >= min_area:
+            sig_top_ys.append(int(stats[lbl, cv2.CC_STAT_TOP]))
+
+    if len(sig_top_ys) < 2:
+        return False
+    has_top_touch = any(y <= top_margin for y in sig_top_ys)
+    has_non_top = any(y > top_margin for y in sig_top_ys)
+    return has_top_touch and has_non_top
+
+
+def detect_tight_finger_gaps(
+    rgb_np: np.ndarray,
+    alpha_np: np.ndarray,
+    cfg: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Phát hiện khe hẹp khó tách nằm sâu bên trong bao lồi (convex hull) của bàn tay.
+
+    Dùng phép đóng hình thái học MORPH_CLOSE (kernel ~3-4% chiều rộng) để tìm các
+    vùng khe hẹp kéo dài (`closed_mask - fg_mask`). Trả về (True, detail) nếu có
+    >= `tight_gap_min_count` khe hẹp kéo dài VÀ vùng khe có bóng tối đậm (V < 110)
+    HOẶC có nhiều mảnh nhiễu nhỏ / viền bán trong suốt lởm chởm.
+    """
+    cfg = cfg or {}
+    h, w = alpha_np.shape[:2]
+    max_dim = max(h, w)
+    if max_dim > 512:
+        scale_s = 512.0 / float(max_dim)
+        sw = max(32, int(round(w * scale_s)))
+        sh = max(32, int(round(h * scale_s)))
+        small_rgb = cv2.resize(rgb_np, (sw, sh), interpolation=cv2.INTER_AREA)
+        small_alpha = cv2.resize(alpha_np, (sw, sh), interpolation=cv2.INTER_AREA)
+    else:
+        sh, sw = h, w
+        small_rgb = rgb_np
+        small_alpha = alpha_np
+
+    if float(np.mean(detect_skin_mask(small_rgb))) < 0.05:
+        return False, ""
+
+    fg_mask = (small_alpha >= 128).astype(np.uint8) * 255
+    contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    min_cnt_area = float(sh * sw) * 0.01
+    sig_pts = [cnt for cnt in contours if cv2.contourArea(cnt) >= min_cnt_area]
+    if not sig_pts:
+        return False, ""
+
+    hull = cv2.convexHull(np.vstack(sig_pts))
+    hull_mask = np.zeros((sh, sw), dtype=np.uint8)
+    cv2.fillConvexPoly(hull_mask, hull, 255)
+    hull_inner = cv2.erode(
+        hull_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), iterations=1
+    )
+
+    kernel_ratio = float(cfg.get("tight_gap_kernel_ratio", 0.035))
+    k = max(9, int(round(sw * kernel_ratio))) | 1
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    closed_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, close_kernel)
+    gap_mask = ((closed_mask > 0) & (fg_mask == 0) & (hull_inner > 0)).astype(np.uint8)
+
+    if not np.any(gap_mask):
+        return False, ""
+
+    min_gap_area = max(16, int(sh * sw * 0.0003))
+    min_len_px = max(12, int(round(sw * 0.03)))
+    min_gap_count = int(cfg.get("tight_gap_min_count", 2))
+
+    n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(gap_mask, connectivity=8)
+    elongated_mask = np.zeros((sh, sw), dtype=bool)
+    elongated_count = 0
+
+    for lbl in range(1, n_cc):
+        area = int(cc_stats[lbl, cv2.CC_STAT_AREA])
+        if area < min_gap_area:
+            continue
+        comp_mask = (cc_labels == lbl).astype(np.uint8)
+        pts = cv2.findNonZero(comp_mask)
+        if pts is None or len(pts) < 5:
+            continue
+        (_, _), (rw, rh), _ = cv2.minAreaRect(pts)
+        major = max(float(rw), float(rh))
+        minor = max(1.0, min(float(rw), float(rh)))
+        aspect = major / minor
+        if aspect >= 1.8 or major >= float(min_len_px):
+            elongated_mask |= comp_mask > 0
+            elongated_count += 1
+
+    if elongated_count < min_gap_count:
+        return False, ""
+
+    hsv_small = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2HSV)
+    dark_v_thresh = float(cfg.get("tight_gap_dark_v_threshold", 110.0))
+    dark_min_frac = float(cfg.get("tight_gap_dark_min_fraction", 0.25))
+    semi_min_frac = float(cfg.get("tight_gap_semi_alpha_min_fraction", 0.18))
+    min_speck_count = int(cfg.get("tight_gap_min_speck_count", 3))
+
+    dark_frac = float(np.mean(hsv_small[elongated_mask, 2] < dark_v_thresh))
+
+    rim_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    gap_rim = cv2.dilate(elongated_mask.astype(np.uint8) * 255, rim_k) > 0
+    rim_alpha = small_alpha[gap_rim]
+    semi_frac = float(np.mean((rim_alpha >= 15) & (rim_alpha <= 240))) if rim_alpha.size > 0 else 0.0
+
+    # Đếm mảnh nhiễu nhỏ tách rời nằm bên trong bao lồi bàn tay
+    fg_inner = ((small_alpha >= 128) & (hull_inner > 0)).astype(np.uint8)
+    n_fg, _, fg_stats, _ = cv2.connectedComponentsWithStats(fg_inner, connectivity=8)
+    max_speck_area = max(32, int(sh * sw * 0.002))
+    speck_count = sum(
+        1
+        for i in range(1, n_fg)
+        if 16 <= int(fg_stats[i, cv2.CC_STAT_AREA]) < max_speck_area
+    )
+
+    has_dark = dark_frac >= dark_min_frac
+    has_noisy = semi_frac >= semi_min_frac or speck_count >= min_speck_count
+    if has_dark or has_noisy:
+        detail = f"gaps={elongated_count},dark={dark_frac:.2f},semi={semi_frac:.2f},specks={speck_count}"
+        return True, detail
+    return False, ""
 
 
 def detect_skin_mask(rgb_np: np.ndarray) -> np.ndarray:
@@ -1004,7 +1381,8 @@ class BackgroundRemover:
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.cfg = cfg
-        self.primary_model: str = cfg.get("primary_model", "birefnet-general")
+        self.primary_model: str = str(cfg.get("primary_model", "isnet-general-use"))
+        self.hero_model: str = str(cfg.get("hero_model", "birefnet-general-lite"))
         self.fallback_models: list[str] = list(
             cfg.get("fallback_models", ["birefnet-general-lite", "isnet-general-use", "u2net"])
         )
@@ -1043,22 +1421,36 @@ class BackgroundRemover:
         self._human_session = None
         gc.collect()
 
-    def _ensure_session(self) -> tuple[Any, str]:
-        if self._session is not None and self._active_model is not None:
-            return self._session, self._active_model
-
+    def _ensure_session(self, model_override: Optional[str] = None) -> tuple[Any, str]:
         from rembg import new_session
 
-        candidates = [self.primary_model] + [
-            m for m in self.fallback_models if m != self.primary_model
+        requested = model_override or self.primary_model
+        candidates = [requested] + [
+            m for m in self.fallback_models if m != requested
         ]
+        available_candidates = [m for m in candidates if m not in self._failed_models]
+        if not available_candidates:
+            raise RuntimeError(
+                f"Không thể nạp bất kỳ model tách nền nào cho '{requested}'."
+            )
+
+        desired = available_candidates[0]
+        if self._session is not None and self._active_model == desired:
+            return self._session, self._active_model
+
+        if self._session is not None and self._active_model != desired:
+            logger.info(
+                "Chuyển model tách nền '%s' -> '%s': giải phóng session cũ để tiết kiệm RAM...",
+                self._active_model,
+                desired,
+            )
+            self.release_sessions()
+
         providers = self._get_providers()
         sess_opts = _build_ort_session_options(providers)
         errors: list[str] = []
 
-        for model_name in candidates:
-            if model_name in self._failed_models:
-                continue
+        for model_name in available_candidates:
             try:
                 logger.info("Đang nạp model tách nền '%s' (providers=%s)...", model_name, providers)
                 session = new_session(model_name, sess_opts=sess_opts, providers=providers)
@@ -1108,15 +1500,20 @@ class BackgroundRemover:
             for tok in ("memoryerror", "bad allocation", "outofmemory", "insufficient memory", "unable to allocate")
         )
 
-    def _run_product_mask(self, rgb: Image.Image) -> tuple[np.ndarray, str, list[str]]:
+    def _run_product_mask(
+        self,
+        rgb: Image.Image,
+        model_override: Optional[str] = None,
+    ) -> tuple[np.ndarray, str, list[str]]:
         from rembg import remove as rembg_remove
 
+        target_model = model_override or self.primary_model
         notes: list[str] = []
         tried_oom: set[str] = set()
 
         while True:
-            session, model_name = self._ensure_session()
-            if model_name != self.primary_model:
+            session, model_name = self._ensure_session(model_override=target_model)
+            if model_name != target_model:
                 tag = f"oom_fallback:{model_name}" if tried_oom else f"fallback_model:{model_name}"
                 if tag not in notes:
                     notes.append(tag)
@@ -1165,10 +1562,14 @@ class BackgroundRemover:
                     continue
                 raise
 
-    def remove(self, pil_rgb: Image.Image) -> tuple[Image.Image, str, list[str]]:
+    def remove(
+        self,
+        pil_rgb: Image.Image,
+        model_override: Optional[str] = None,
+    ) -> tuple[Image.Image, str, list[str]]:
         """Tách nền ảnh RGB (Nhánh A - nền tối/phức tạp)."""
         rgb = pil_rgb.convert("RGB")
-        alpha_np, model_name, notes = self._run_product_mask(rgb)
+        alpha_np, model_name, notes = self._run_product_mask(rgb, model_override=model_override)
         out_rgba = rgb.convert("RGBA")
         out_rgba.putalpha(Image.fromarray(alpha_np, mode="L"))
         if self.edge_decontamination:
@@ -1182,31 +1583,34 @@ class BackgroundRemover:
         branch: str,
         qualifying_corners: list[int],
         bg_lab: np.ndarray,
+        model_override: Optional[str] = None,
     ) -> tuple[Image.Image, str, list[str], list[str]]:
-        """Tách nền phân 3 nhánh với cơ chế Conditional Hand Rescue (chống phình viền xám):
+        """Tách nền phân nhánh với cơ chế Conditional Hand Rescue (chống phình viền xám):
 
-        - `true_dark_bg` (khi không bật Keep Dark BG): chạy model sản phẩm hiện tại.
-        - `light_gray_studio` (+ human_hand_protection):
-          1. Chạy model chính (`alpha_product`) và đo độ phủ trên vùng da tay (`detect_skin_mask()`).
+        - `true_dark_bg` (khi không bật Keep Dark BG hoặc Hero ép tách nền): chạy model sản phẩm.
+        - `uniform_solid_bg` (có >=2 góc xám studio) / `light_gray_studio` (+ human_hand_protection):
+          1. Chạy model chỉ định (`alpha_product`) và đo độ phủ trên vùng da tay (`detect_skin_mask()`).
           2. Nếu `alpha_product` đã phủ >= 75% vùng da tay -> DÙNG THẲNG `alpha_product`,
              KHÔNG gộp thêm `u2net_human_seg` hay `flood-fill` để giữ biên ngón tay sắc nét tối đa.
           3. Chỉ khi phủ < 75% -> kích hoạt cứu hộ với mask đã co (`cv2.erode` 2px),
              KHÔNG dilate `skin_protected` ra ngoài, lọc Guided Filter + khử viền xám 1px.
-        - `other_complex` (+ human_hand_protection):
+        - `other_complex` / `lifestyle_or_cluttered` / `hard_shadow_bg` / nền màu trơn (+ human_hand_protection):
           LUÔN tách nền sang #FFFFFF; chỉ chạy gộp `u2net_human_seg` (đã erode 2px)
           khi vùng da >= 5% diện tích ảnh VÀ model chính phủ < 75% vùng da.
         """
         from rembg import remove as rembg_remove
-        from scipy.ndimage import binary_fill_holes
 
         if branch == "true_dark_bg" or not self.human_hand_protection:
-            out_rgba, model_name, notes = self.remove(pil_rgb)
+            out_rgba, model_name, notes = self.remove(pil_rgb, model_override=model_override)
             notes.insert(0, f"branch:{branch}")
             return out_rgba, model_name, notes, []
 
         skin_cov_thresh = float(self.cfg.get("hand_rescue_skin_coverage_threshold", 0.75))
         rescue_erode_px = max(1, int(self.cfg.get("hand_rescue_erode_px", 2)))
         gf_radius = max(2, int(self.cfg.get("hand_rescue_guided_filter_radius", 6)))
+        max_hole_ratio = float(self.cfg.get("max_fill_hole_area_ratio", 0.0005))
+        gap_lab_de = float(self.cfg.get("finger_gap_bg_lab_de", 18.0))
+        gap_prod_max = float(self.cfg.get("finger_gap_product_alpha_max", 0.35))
         erode_kernel = cv2.getStructuringElement(
             cv2.MORPH_ELLIPSE, (2 * rescue_erode_px + 1, 2 * rescue_erode_px + 1)
         )
@@ -1253,8 +1657,10 @@ class BackgroundRemover:
         rgb_np = np.array(rgb)
         h, w = rgb_np.shape[:2]
 
-        # 1. Chạy model chính trước tiên
-        alpha_product, model_name, prod_notes = self._run_product_mask(rgb)
+        # 1. Chạy model chính (hoặc hero_model) trước tiên
+        alpha_product, model_name, prod_notes = self._run_product_mask(
+            rgb, model_override=model_override
+        )
         gc.collect()
 
         # Đo độ phủ của alpha_product lên vùng da tay
@@ -1265,8 +1671,12 @@ class BackgroundRemover:
             float(np.mean(alpha_product[skin_mask] >= 128)) if skin_pixels > 0 else 1.0
         )
 
-        # --- NHÁNH 3: other_complex ---
-        if branch == "other_complex":
+        # --- NHÁNH C: không phải studio xám (other_complex / lifestyle / hard_shadow / nền màu trơn) ---
+        is_gray_studio = (
+            branch == "light_gray_studio"
+            or (branch == "uniform_solid_bg" and len(qualifying_corners) >= 2)
+        )
+        if not is_gray_studio:
             other_skin_min = float(self.cfg.get("other_complex_skin_min_ratio", 0.05))
             notes_c: list[str] = list(prod_notes)
 
@@ -1300,14 +1710,21 @@ class BackgroundRemover:
                 del alpha_guided
                 label_used = f"{model_name}+{self.human_seg_model}"
             else:
-                alpha_union = alpha_product
-            del skin_mask, rgb_np, alpha_product
+                alpha_union = alpha_product.copy()
 
-            filled = binary_fill_holes(alpha_union >= 128)
-            holes = filled & (alpha_union < 128)
-            if np.any(holes):
-                alpha_union = np.where(holes, 255, alpha_union).astype(np.uint8)
-            del filled, holes
+            alpha_union = fill_small_holes(alpha_union, max_hole_area_ratio=max_hole_ratio)
+            alpha_union, gap_cut = restore_finger_gap_background(
+                rgb_np=rgb_np,
+                alpha_u8=alpha_union,
+                alpha_product_u8=alpha_product,
+                skin_mask=skin_mask,
+                bg_lab=bg_lab,
+                lab_de_tol=gap_lab_de,
+                prod_alpha_max=gap_prod_max,
+            )
+            if gap_cut > 0:
+                notes_c.append(f"finger_gap_restored:{gap_cut}")
+            del skin_mask, rgb_np, alpha_product
 
             out_rgba = rgb.convert("RGBA")
             out_rgba.putalpha(Image.fromarray(alpha_union, mode="L"))
@@ -1384,7 +1801,7 @@ class BackgroundRemover:
         if np.any(extra_hand_mask):
             rescue_mask = np.maximum(rescue_mask, extra_hand_mask.astype(np.uint8) * 255)
             notes.append("floodfill_hand_union_eroded")
-        del cc_labels, cc_stats, extra_hand_mask, skin_mask, flood_bool
+        del cc_labels, cc_stats, extra_hand_mask, flood_bool
 
         # Lọc Guided Filter chỉ trên mask cứu hộ để ép biên ôm sát mép ngón tay thật
         if np.any(rescue_mask > 0):
@@ -1397,12 +1814,8 @@ class BackgroundRemover:
             del rescue_mask
             alpha_union = alpha_product.copy()
 
-        # Lấp lỗ rỗng bên trong khối chủ thể đã hợp nhất
-        filled = binary_fill_holes(alpha_union >= 128)
-        holes = filled & (alpha_union < 128)
-        if np.any(holes):
-            alpha_union = np.where(holes, 255, alpha_union).astype(np.uint8)
-        del filled, holes
+        # Chỉ lấp lỗ nhỏ li ti (< 0.05% diện tích ảnh), tránh lấp khe giữa các ngón tay
+        alpha_union = fill_small_holes(alpha_union, max_hole_area_ratio=max_hole_ratio)
 
         # 4. Sanity Check: phát hiện xóa nhầm bàn tay (diện tích < 12% hoặc vỡ mảnh rời rạc)
         fg_bin = alpha_union >= 128
@@ -1439,7 +1852,21 @@ class BackgroundRemover:
                 if h_note.startswith("union_with:")
                 else f"{model_name}+floodfill_skin"
             )
-        del flood_eroded, alpha_product
+        del flood_eroded
+
+        # Khôi phục khe nền xám/tối bị tràn giữa các ngón tay
+        alpha_final, gap_cut = restore_finger_gap_background(
+            rgb_np=rgb_np,
+            alpha_u8=alpha_final,
+            alpha_product_u8=alpha_product,
+            skin_mask=skin_mask,
+            bg_lab=bg_lab,
+            lab_de_tol=gap_lab_de,
+            prod_alpha_max=gap_prod_max,
+        )
+        if gap_cut > 0:
+            notes.append(f"finger_gap_restored:{gap_cut}")
+        del skin_mask, alpha_product
 
         # Khử viền xám bão hòa thấp còn sót trên dải biên ngoài 1px
         alpha_final = refine_gray_halo_rim(rgb_np, alpha_final, bg_lab, self.cfg)
@@ -1719,6 +2146,58 @@ def format_dark_bg_square(
     return out_rgb, placement_mode, scale, upscaled_label, notes
 
 
+def format_center_crop_square(
+    rgb_img: Image.Image,
+    target_size: int,
+    upscaler: Upscaler,
+    up_cfg: dict[str, Any],
+) -> tuple[Image.Image, str, float, str, list[str]]:
+    """Center-Crop ảnh về tỉ lệ vuông 1:1 (không chèn viền trắng), resize >= target_size & sRGB."""
+    notes: list[str] = []
+    rgb = rgb_img.convert("RGB")
+    orig_w, orig_h = rgb.size
+    side = min(orig_w, orig_h)
+
+    if orig_w == orig_h:
+        square_rgb = rgb
+    else:
+        left = (orig_w - side) // 2
+        top = (orig_h - side) // 2
+        square_rgb = rgb.crop((left, top, left + side, top + side))
+
+    scale = target_size / float(max(1, side))
+    if scale > upscaler.min_trigger_ratio:
+        if upscaler.enabled and upscaler.backend != "lanczos":
+            rgba_in = square_rgb.convert("RGBA")
+            resized_rgba, upscaled_label, up_notes = upscaler.resize_subject(
+                subject_rgba=rgba_in,
+                target_w=target_size,
+                target_h=target_size,
+                scale_ratio=scale,
+            )
+            notes.extend(up_notes)
+            out_rgb = resized_rgba.convert("RGB")
+        else:
+            out_rgb = square_rgb.resize((target_size, target_size), Image.Resampling.LANCZOS)
+            upscaled_label = "Yes (Lanczos)"
+    else:
+        if square_rgb.size != (target_size, target_size):
+            out_rgb = square_rgb.resize((target_size, target_size), Image.Resampling.LANCZOS)
+        else:
+            out_rgb = square_rgb
+        upscaled_label = "No"
+
+    if bool(up_cfg.get("unsharp_mask_enabled", True)):
+        radius = float(up_cfg.get("unsharp_radius", 1.0))
+        percent = int(up_cfg.get("unsharp_percent", 65))
+        threshold = int(up_cfg.get("unsharp_threshold", 3))
+        out_rgb = out_rgb.filter(
+            ImageFilter.UnsharpMask(radius=radius, percent=percent, threshold=threshold)
+        )
+
+    return out_rgb, "center_crop_1:1", scale, upscaled_label, notes
+
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     """Ghi file an toàn qua file tạm rồi replace để tránh file lỗi khi bị ngắt giữa chừng."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1740,57 +2219,64 @@ def export_dual_outputs(
     product_dir: Path,
     output_basename: str,
     export_cfg: dict[str, Any],
-) -> tuple[Path, Path, float, float, list[str]]:
-    """Xuất song song bản Web (.webp) và bản Social (.jpg) kèm ICC profile sRGB."""
+) -> tuple[Optional[Path], Optional[Path], float, float, list[str]]:
+    """Xuất bản Web (.webp) và/hoặc Social (.jpg) theo `export.output_format` kèm ICC profile sRGB."""
     notes: list[str] = []
     srgb_icc = get_srgb_icc_bytes()
+    output_format = normalize_output_format(export_cfg.get("output_format", "both"))
 
-    web_dir = product_dir / export_cfg.get("web_folder_name", "_output_web")
-    social_dir = product_dir / export_cfg.get("social_folder_name", "_output_social")
-    web_path = web_dir / f"{output_basename}.webp"
-    social_path = social_dir / f"{output_basename}.jpg"
+    web_path: Optional[Path] = None
+    social_path: Optional[Path] = None
+    web_size_kb = 0.0
+    social_size_kb = 0.0
 
     # 1. Xuất WebP (ưu tiên Q=88, tự hạ nhẹ nếu vượt web_max_kb=150KB)
-    web_quality = int(export_cfg.get("web_quality", 88))
-    web_max_kb = float(export_cfg.get("web_max_kb", 150))
-    web_min_quality = int(export_cfg.get("web_min_quality", 72))
+    if output_format in ("both", "webp"):
+        web_dir = product_dir / export_cfg.get("web_folder_name", "_output_web")
+        web_path = web_dir / f"{output_basename}.webp"
+        web_quality = int(export_cfg.get("web_quality", 88))
+        web_max_kb = float(export_cfg.get("web_max_kb", 150))
+        web_min_quality = int(export_cfg.get("web_min_quality", 72))
 
-    chosen_q = web_quality
-    web_bytes = b""
-    while True:
-        buf = io.BytesIO()
-        canvas_rgb.save(
-            buf,
-            format="WEBP",
-            quality=chosen_q,
-            method=6,
-            icc_profile=srgb_icc,
-        )
-        web_bytes = buf.getvalue()
-        size_kb = len(web_bytes) / 1024.0
-        if web_max_kb <= 0 or size_kb <= web_max_kb or chosen_q <= web_min_quality:
-            break
-        chosen_q = max(web_min_quality, chosen_q - 4)
+        chosen_q = web_quality
+        web_bytes = b""
+        while True:
+            buf = io.BytesIO()
+            canvas_rgb.save(
+                buf,
+                format="WEBP",
+                quality=chosen_q,
+                method=6,
+                icc_profile=srgb_icc,
+            )
+            web_bytes = buf.getvalue()
+            size_kb = len(web_bytes) / 1024.0
+            if web_max_kb <= 0 or size_kb <= web_max_kb or chosen_q <= web_min_quality:
+                break
+            chosen_q = max(web_min_quality, chosen_q - 4)
 
-    if chosen_q != web_quality:
-        notes.append(f"webp_quality_adjusted:{chosen_q}")
+        if chosen_q != web_quality:
+            notes.append(f"webp_quality_adjusted:{chosen_q}")
 
-    _atomic_write_bytes(web_path, web_bytes)
-    web_size_kb = round(len(web_bytes) / 1024.0, 2)
+        _atomic_write_bytes(web_path, web_bytes)
+        web_size_kb = round(len(web_bytes) / 1024.0, 2)
 
     # 2. Xuất JPG chất lượng cao (Q=95, subsampling=0)
-    social_buf = io.BytesIO()
-    canvas_rgb.save(
-        social_buf,
-        format="JPEG",
-        quality=int(export_cfg.get("social_quality", 95)),
-        subsampling=int(export_cfg.get("social_subsampling", 0)),
-        optimize=True,
-        icc_profile=srgb_icc,
-    )
-    social_bytes = social_buf.getvalue()
-    _atomic_write_bytes(social_path, social_bytes)
-    social_size_kb = round(len(social_bytes) / 1024.0, 2)
+    if output_format in ("both", "jpg"):
+        social_dir = product_dir / export_cfg.get("social_folder_name", "_output_social")
+        social_path = social_dir / f"{output_basename}.jpg"
+        social_buf = io.BytesIO()
+        canvas_rgb.save(
+            social_buf,
+            format="JPEG",
+            quality=int(export_cfg.get("social_quality", 95)),
+            subsampling=int(export_cfg.get("social_subsampling", 0)),
+            optimize=True,
+            icc_profile=srgb_icc,
+        )
+        social_bytes = social_buf.getvalue()
+        _atomic_write_bytes(social_path, social_bytes)
+        social_size_kb = round(len(social_bytes) / 1024.0, 2)
 
     return web_path, social_path, web_size_kb, social_size_kb, notes
 
@@ -1820,8 +2306,17 @@ class ImagePipeline:
         )
         return basename, web_path, social_path
 
-    def process_image(self, source_path: Path, product_dir: Path, original_filename: str) -> ProcessResult:
+    def process_image(
+        self,
+        source_path: Path,
+        product_dir: Path,
+        original_filename: str,
+        is_hero: Optional[bool] = None,
+    ) -> ProcessResult:
         """Xử lý trọn gói một ảnh sản phẩm."""
+        if is_hero is None:
+            is_hero = "hero" in original_filename.lower()
+
         basename = clean_output_basename(
             original_filename,
             suffix_pattern=str(self.export_cfg.get("strip_suffix_pattern", "-raw")),
@@ -1858,8 +2353,11 @@ class ImagePipeline:
 
         rgb_img = pil_img.convert("RGB")
         rgb_np = np.array(rgb_img)
+        force_remove_bg_hero = bool(self.bg_cfg.get("force_remove_bg_hero", True))
+        hero_force = bool(is_hero and force_remove_bg_hero)
+        target_size = int(self.place_cfg.get("canvas_size", 1080))
 
-        # --- BƯỚC 1: KIỂM TRA NỀN TRẮNG & TÁCH NỀN ---
+        # --- BƯỚC 1: KIỂM TRA NỀN TRẮNG, PHÂN LOẠI 5 NHÁNH & TÁCH NỀN ---
         if has_real_transparency:
             subject_rgba_full = pil_img.copy()
             bg_removed_label = "No (Has Alpha)"
@@ -1880,44 +2378,126 @@ class ImagePipeline:
         else:
             branch, qualifying_corners, bg_lab = classify_background_branch(rgb_np, self.bg_cfg)
             keep_dark_bg = bool(self.bg_cfg.get("keep_dark_background", True))
+            skip_lifestyle_shadow = bool(self.bg_cfg.get("skip_lifestyle_and_hard_shadow", True))
+            auto_skip_tight_moody = bool(self.bg_cfg.get("auto_skip_tight_gaps_moody_bg", True))
 
-            if branch == "true_dark_bg" and keep_dark_bg:
-                canvas_rgb, place_mode, scale_val, upscaled_label, dark_notes = format_dark_bg_square(
-                    rgb_img=rgb_img,
-                    target_size=int(self.place_cfg.get("canvas_size", 1080)),
-                    upscaler=self.upscaler,
-                    up_cfg=self.up_cfg,
-                )
-                web_path, social_path, web_kb, social_kb, export_notes = export_dual_outputs(
-                    canvas_rgb=canvas_rgb,
-                    product_dir=product_dir,
-                    output_basename=basename,
-                    export_cfg=self.export_cfg,
-                )
-                notes.append("branch:A_keep_dark_bg")
-                notes.extend(dark_notes)
-                notes.extend(export_notes)
-                return ProcessResult(
-                    status="Success",
-                    output_basename=basename,
-                    original_size=orig_size_str,
-                    bg_removed="Kept Dark BG (Format Only)",
-                    placement_mode=place_mode,
-                    upscaled=upscaled_label,
-                    upscale_factor=round(scale_val, 3),
-                    web_path=web_path,
-                    social_path=social_path,
-                    web_size_kb=web_kb,
-                    social_size_kb=social_kb,
-                    warnings=warnings,
-                    notes=notes,
-                )
+            if not hero_force:
+                if branch == "true_dark_bg" and keep_dark_bg:
+                    canvas_rgb, place_mode, scale_val, upscaled_label, dark_notes = format_dark_bg_square(
+                        rgb_img=rgb_img,
+                        target_size=target_size,
+                        upscaler=self.upscaler,
+                        up_cfg=self.up_cfg,
+                    )
+                    web_path, social_path, web_kb, social_kb, export_notes = export_dual_outputs(
+                        canvas_rgb=canvas_rgb,
+                        product_dir=product_dir,
+                        output_basename=basename,
+                        export_cfg=self.export_cfg,
+                    )
+                    notes.append("branch:A_keep_dark_bg")
+                    notes.extend(dark_notes)
+                    notes.extend(export_notes)
+                    return ProcessResult(
+                        status="Success",
+                        output_basename=basename,
+                        original_size=orig_size_str,
+                        bg_removed="Kept Dark BG (Format Only)",
+                        placement_mode=place_mode,
+                        upscaled=upscaled_label,
+                        upscale_factor=round(scale_val, 3),
+                        web_path=web_path,
+                        social_path=social_path,
+                        web_size_kb=web_kb,
+                        social_size_kb=social_kb,
+                        warnings=warnings,
+                        notes=notes,
+                    )
+
+                if branch in ("lifestyle_or_cluttered", "hard_shadow_bg") and skip_lifestyle_shadow:
+                    canvas_rgb, place_mode, scale_val, upscaled_label, crop_notes = format_center_crop_square(
+                        rgb_img=rgb_img,
+                        target_size=target_size,
+                        upscaler=self.upscaler,
+                        up_cfg=self.up_cfg,
+                    )
+                    web_path, social_path, web_kb, social_kb, export_notes = export_dual_outputs(
+                        canvas_rgb=canvas_rgb,
+                        product_dir=product_dir,
+                        output_basename=basename,
+                        export_cfg=self.export_cfg,
+                    )
+                    bg_label = (
+                        "Skipped BG (Lifestyle/Cluttered - 1:1 Crop)"
+                        if branch == "lifestyle_or_cluttered"
+                        else "Skipped BG (Hard Shadow - 1:1 Crop)"
+                    )
+                    notes.append(f"branch:{branch}_center_crop")
+                    notes.extend(crop_notes)
+                    notes.extend(export_notes)
+                    return ProcessResult(
+                        status="Success",
+                        output_basename=basename,
+                        original_size=orig_size_str,
+                        bg_removed=bg_label,
+                        placement_mode=place_mode,
+                        upscaled=upscaled_label,
+                        upscale_factor=round(scale_val, 3),
+                        web_path=web_path,
+                        social_path=social_path,
+                        web_size_kb=web_kb,
+                        social_size_kb=social_kb,
+                        warnings=warnings,
+                        notes=notes,
+                    )
+
+                if branch == "moody_closeup_bg" and auto_skip_tight_moody:
+                    canvas_rgb, place_mode, scale_val, upscaled_label, crop_notes = format_center_crop_square(
+                        rgb_img=rgb_img,
+                        target_size=target_size,
+                        upscaler=self.upscaler,
+                        up_cfg=self.up_cfg,
+                    )
+                    web_path, social_path, web_kb, social_kb, export_notes = export_dual_outputs(
+                        canvas_rgb=canvas_rgb,
+                        product_dir=product_dir,
+                        output_basename=basename,
+                        export_cfg=self.export_cfg,
+                    )
+                    notes.append("branch:moody_closeup_bg_center_crop")
+                    notes.extend(crop_notes)
+                    notes.extend(export_notes)
+                    return ProcessResult(
+                        status="Success",
+                        output_basename=basename,
+                        original_size=orig_size_str,
+                        bg_removed="Skipped BG (Lifestyle/Moody BG - 1:1 Crop)",
+                        placement_mode=place_mode,
+                        upscaled=upscaled_label,
+                        upscale_factor=round(scale_val, 3),
+                        web_path=web_path,
+                        social_path=social_path,
+                        web_size_kb=web_kb,
+                        social_size_kb=social_kb,
+                        warnings=warnings,
+                        notes=notes,
+                    )
+
+            selected_model = self.bg_remover.hero_model if is_hero else self.bg_remover.primary_model
+            if hero_force and branch in (
+                "true_dark_bg",
+                "lifestyle_or_cluttered",
+                "hard_shadow_bg",
+                "moody_closeup_bg",
+            ):
+                notes.append(f"hero_force_remove_bg (override:{branch})")
 
             subject_rgba_full, model_used, bg_notes, bg_warnings = self.bg_remover.remove_with_branch(
                 pil_rgb=rgb_img,
                 branch=branch,
                 qualifying_corners=qualifying_corners,
                 bg_lab=bg_lab,
+                model_override=selected_model,
             )
             bg_removed_label = f"Yes ({model_used})"
             notes.extend(bg_notes)
@@ -1956,7 +2536,99 @@ class ImagePipeline:
         elif analysis.area_ratio > max_area_warn and not bg_removed_label.startswith("No"):
             warnings.append(f"subject_nearly_full_frame ({analysis.area_ratio * 100:.1f}%)")
 
-        target_size = int(self.place_cfg.get("canvas_size", 1080))
+        # Post-Segmentation Fallback: tự hủy tách nền & Center-Crop 1:1 cho ảnh thường
+        # nếu mask chạm >= 3 cạnh hoặc có vật thể phụ tách rời chạm mép trên.
+        if (
+            bg_removed_label.startswith("Yes")
+            and not hero_force
+            and bool(self.bg_cfg.get("fallback_on_heavily_cropped", True))
+        ):
+            is_heavily_cropped = len(analysis.touched_edges) >= 3
+            detached_top = has_detached_top_edge_object(
+                alpha_np=alpha_np,
+                alpha_threshold=int(self.bg_cfg.get("alpha_threshold_bbox", 12)),
+                edge_touch_margin_ratio=float(self.place_cfg.get("edge_touch_margin_ratio", 0.008)),
+            )
+            if is_heavily_cropped or detached_top:
+                if is_heavily_cropped:
+                    warnings.append(f"heavily_cropped_edges ({','.join(analysis.touched_edges)})")
+                if detached_top:
+                    warnings.append("detached_top_edge_object")
+                notes.append("post_seg_fallback:kept_original_1:1_crop")
+                canvas_rgb, place_mode, scale_val, upscaled_label, crop_notes = format_center_crop_square(
+                    rgb_img=rgb_img,
+                    target_size=target_size,
+                    upscaler=self.upscaler,
+                    up_cfg=self.up_cfg,
+                )
+                web_path, social_path, web_kb, social_kb, export_notes = export_dual_outputs(
+                    canvas_rgb=canvas_rgb,
+                    product_dir=product_dir,
+                    output_basename=basename,
+                    export_cfg=self.export_cfg,
+                )
+                notes.extend(crop_notes)
+                notes.extend(export_notes)
+                del pil_img, rgb_img, rgb_np, alpha_np, subject_rgba_full, canvas_rgb
+                return ProcessResult(
+                    status="Success",
+                    output_basename=basename,
+                    original_size=orig_size_str,
+                    bg_removed="Fallback (Kept Original - Heavily Cropped)",
+                    placement_mode=place_mode,
+                    upscaled=upscaled_label,
+                    upscale_factor=round(scale_val, 3),
+                    web_path=web_path,
+                    social_path=social_path,
+                    web_size_kb=web_kb,
+                    social_size_kb=social_kb,
+                    warnings=warnings,
+                    notes=notes,
+                )
+
+        # Post-Segmentation Fallback 2: khe hẹp khó tách giữa các ngón tay (Tight Finger Gaps)
+        if (
+            bg_removed_label.startswith("Yes")
+            and not hero_force
+            and bool(self.bg_cfg.get("auto_skip_tight_gaps_moody_bg", True))
+        ):
+            has_tight_gaps, gap_detail = detect_tight_finger_gaps(
+                rgb_np=rgb_np, alpha_np=alpha_np, cfg=self.bg_cfg
+            )
+            if has_tight_gaps:
+                warnings.append(f"tight_finger_gaps ({gap_detail})")
+                notes.append("post_seg_fallback:tight_finger_gaps_1:1_crop")
+                canvas_rgb, place_mode, scale_val, upscaled_label, crop_notes = format_center_crop_square(
+                    rgb_img=rgb_img,
+                    target_size=target_size,
+                    upscaler=self.upscaler,
+                    up_cfg=self.up_cfg,
+                )
+                web_path, social_path, web_kb, social_kb, export_notes = export_dual_outputs(
+                    canvas_rgb=canvas_rgb,
+                    product_dir=product_dir,
+                    output_basename=basename,
+                    export_cfg=self.export_cfg,
+                )
+                notes.extend(crop_notes)
+                notes.extend(export_notes)
+                del pil_img, rgb_img, rgb_np, alpha_np, subject_rgba_full, canvas_rgb
+                return ProcessResult(
+                    status="Success",
+                    output_basename=basename,
+                    original_size=orig_size_str,
+                    bg_removed="Fallback (Kept Original - Tight Finger Gaps)",
+                    placement_mode=place_mode,
+                    upscaled=upscaled_label,
+                    upscale_factor=round(scale_val, 3),
+                    web_path=web_path,
+                    social_path=social_path,
+                    web_size_kb=web_kb,
+                    social_size_kb=social_kb,
+                    warnings=warnings,
+                    notes=notes,
+                )
+
         plan = compute_smart_placement(
             analysis=analysis,
             target_size=target_size,

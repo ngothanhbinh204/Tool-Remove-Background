@@ -8,7 +8,7 @@ input:
   # Đường dẫn thư mục cha khi mode = "local"
   local_root: "./sample_data"
   # URL hoặc Folder ID của thư mục cha trên Google Drive khi mode = "drive"
-  drive_folder_url: ""
+  drive_folder_url: "https://drive.google.com/drive/folders/11EDBRGK1I_fY-qX71czWvu8QvgnHn0ut"
   # Thư mục lưu tạm ảnh tải về từ Google Drive (giữ nguyên cấu trúc con)
   drive_download_dir: "./drive_downloads"
   # Tên thư mục chứa ảnh gốc bên trong mỗi mã sản phẩm
@@ -30,15 +30,19 @@ drive:
   credentials_file: "credentials.json"
   # File token tự động sinh ra sau lần đăng nhập Google đầu tiên
   token_file: "token.json"
-  # Quyền truy cập mặc định chỉ đọc. Đổi sang "https://www.googleapis.com/auth/drive" nếu bật upload_outputs
+  # Quyền truy cập: "https://www.googleapis.com/auth/drive" cho phép đọc + tạo thư mục/upload kết quả
+  # (Nếu đổi từ drive.readonly sang drive, tool sẽ tự phát hiện token cũ thiếu quyền và yêu cầu cấp lại)
   scopes:
-    - "https://www.googleapis.com/auth/drive.readonly"
+    - "https://www.googleapis.com/auth/drive"
   # Số lần thử lại khi mạng chập chờn hoặc gặp HTTP 429/5xx
   max_retries: 3
   # Kích thước chunk khi tải file (MB)
   chunk_size_mb: 8
   # Tự động upload _output_web và _output_social ngược lên Google Drive (cần scope drive)
-  upload_outputs: false
+  upload_outputs: true
+  # Định dạng upload lên Drive: "both" (JPG + WebP) | "jpg" (chỉ JPG) | "webp" (chỉ WebP)
+  # Để trống ("") sẽ tự động dùng theo export.output_format
+  upload_format: "both"
 
 background_removal:
   # Sai số tối đa cho phép so với #FFFFFF (255, 255, 255) ở 4 góc và viền
@@ -52,9 +56,13 @@ background_removal:
   # Ngưỡng chênh lệch so với 255 để tách bounding box chủ thể khi bỏ qua tách nền trắng
   white_bg_subject_threshold: 8
 
-  # Model tách nền chính (ưu tiên độ chính xác cao cho mỹ phẩm / móng tay)
-  # Gợi ý: "birefnet-general" (rất nét, ~970MB) | "birefnet-general-lite" | "isnet-general-use" (~176MB) | "bria-rmbg"
-  primary_model: "birefnet-general"
+  # Model tách nền chính cho các ảnh còn lại (nhanh & nhẹ RAM)
+  # Gợi ý: "isnet-general-use" (~176MB) | "birefnet-general-lite" | "birefnet-general" (~970MB) | "bria-rmbg"
+  primary_model: "isnet-general-use"
+  # Model tách nền ưu tiên chất lượng cao dành riêng cho ảnh chứa từ khóa "hero"
+  hero_model: "birefnet-general-lite"
+  # Luôn tách nền ảnh hero sang #FFFFFF (trừ khi đã nền trắng tinh), không bị ảnh hưởng bởi Keep Dark BG / Lifestyle
+  force_remove_bg_hero: true
   # Danh sách model dự phòng nếu model chính không tải/chạy được
   fallback_models:
     - "birefnet-general-lite"
@@ -86,8 +94,8 @@ background_removal:
   dark_bg_border_pixel_max_v: 75.0
   dark_bg_border_min_fraction: 0.70
   dark_bg_border_median_max_v: 60.0
-  # Nhánh 2 — light_gray_studio (nới lỏng cho nền xám studio hơi tối, ưu tiên 2 góc trên)
-  gray_bg_min_v: 135
+  # Nhánh 2 — light_gray_studio (chỉ nhận nền thực sự là xám sáng studio, V >= 155)
+  gray_bg_min_v: 155
   gray_bg_max_s: 30
   gray_bg_max_std: 18.0
   gray_bg_max_de: 25.0
@@ -113,6 +121,40 @@ background_removal:
 
   # Giữ nguyên nền đen gốc cho Nhánh A (ảnh hũ nền đen), chỉ chuẩn hóa 1:1 sRGB & xuất .webp/.jpg
   keep_dark_background: true
+
+  # Bộ phân loại thông minh 5 nhánh (Lifestyle/Cluttered & Hard Shadow -> Center-Crop 1:1)
+  skip_lifestyle_and_hard_shadow: true
+  border_analysis_ratio: 0.12
+  lifestyle_cluster_lab_de: 18.0
+  lifestyle_min_dominant_cluster_ratio: 0.75
+  lifestyle_max_canny_density: 0.05
+  lifestyle_max_laplacian_var: 150.0
+  hard_shadow_max_s: 30.0
+  hard_shadow_min_neutral_ratio: 0.65
+  hard_shadow_bright_min_l: 200.0
+  hard_shadow_bright_min_ratio: 0.20
+  hard_shadow_min_delta_l: 45.0
+  hard_shadow_min_area_ratio: 0.08
+
+  # Post-Segmentation Fallback: tự hủy tách nền & Center-Crop 1:1 khi dính heavily_cropped_edges / vật thể phụ chạm mép trên
+  fallback_on_heavily_cropped: true
+  # Giới hạn kích thước lỗ được lấp trong mask bàn tay (< 0.05% diện tích ảnh) để không lấp khe giữa ngón tay
+  max_fill_hole_area_ratio: 0.0005
+  # Khôi phục khe nền giữa ngón tay (LAB ΔE <= 18 so với nền 4 góc, không phải da, alpha_product < 0.35)
+  finger_gap_bg_lab_de: 18.0
+  finger_gap_product_alpha_max: 0.35
+
+  # Tự động bỏ qua tách nền (Center-Crop 1:1) cho ảnh bàn tay khe hẹp khó tách hoặc nền xám đậm / tối mờ
+  auto_skip_tight_gaps_moody_bg: true
+  moody_bg_max_s: 45.0
+  moody_bg_min_subject_ratio: 0.45
+  moody_bg_min_skin_ratio: 0.10
+  tight_gap_kernel_ratio: 0.035
+  tight_gap_min_count: 2
+  tight_gap_dark_v_threshold: 110.0
+  tight_gap_dark_min_fraction: 0.25
+  tight_gap_semi_alpha_min_fraction: 0.18
+  tight_gap_min_speck_count: 3
 
 placement:
   # Kích thước đầu ra vuông 1:1 (1080, 1200, 1440...)
@@ -159,6 +201,8 @@ upscale_sharpen:
 export:
   # Tự động xóa hậu tố cuối tên file gốc (không phân biệt hoa/thường), VD: hero-raw.jpg -> hero
   strip_suffix_pattern: "-raw"
+  # Định dạng xuất đầu ra: "both" (JPG + WebP) | "jpg" (chỉ JPG) | "webp" (chỉ WebP)
+  output_format: "both"
 
   # Phiên bản Web (nhẹ, tối ưu SEO & tốc độ tải)
   web_folder_name: "_output_web"

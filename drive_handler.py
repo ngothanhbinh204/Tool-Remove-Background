@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import logging
 import os
 import random
@@ -212,6 +213,97 @@ def deduplicate_folder_images(
     return items
 
 
+def resolve_upload_folders(
+    upload_format: Any = None,
+    export_cfg: dict[str, Any] | None = None,
+) -> tuple[str, list[tuple[str, str]]]:
+    """Chuẩn hóa `upload_format` (fallback về `export.output_format` hoặc `'both'`).
+
+    Trả về: `(effective_fmt, [(fmt_key, folder_name), ...])`.
+    """
+    export_cfg = export_cfg or {}
+    raw = str(upload_format or "").strip().lower()
+    if not raw:
+        raw = str(export_cfg.get("output_format", "both") or "both").strip().lower()
+
+    if raw in ("jpg", "jpeg", "social"):
+        fmt = "jpg"
+    elif raw in ("webp", "web"):
+        fmt = "webp"
+    else:
+        fmt = "both"
+
+    social_name = str(export_cfg.get("social_folder_name", "_output_social"))
+    web_name = str(export_cfg.get("web_folder_name", "_output_web"))
+    specs: list[tuple[str, str]] = []
+    if fmt in ("both", "jpg"):
+        specs.append(("jpg", social_name))
+    if fmt in ("both", "webp"):
+        specs.append(("webp", web_name))
+    return fmt, specs
+
+
+def format_upload_status(fmt_outcomes: dict[str, str]) -> str:
+    """Chuyển kết quả upload theo từng định dạng sang nhãn trạng thái cho CSV."""
+    if not fmt_outcomes:
+        return ""
+    values = set(fmt_outcomes.values())
+    if "error" in values:
+        return "Upload Error"
+    jpg_up = fmt_outcomes.get("jpg") in ("created", "updated")
+    webp_up = fmt_outcomes.get("webp") in ("created", "updated")
+    if jpg_up and webp_up:
+        return "Uploaded: Both"
+    if jpg_up:
+        return "Uploaded: JPG"
+    if webp_up:
+        return "Uploaded: WebP"
+    if any(v in ("created", "updated") for v in values):
+        return "Uploaded: Both"
+    if "skipped_md5" in values:
+        return "Skipped (Same MD5)"
+    return ""
+
+
+def _iter_output_files(
+    local_out_dir: Path,
+    folder_name: str,
+    web_folder_name: str = "_output_web",
+    social_folder_name: str = "_output_social",
+) -> list[Path]:
+    """Liệt kê file hợp lệ trong thư mục output (lọc đúng đuôi theo loại thư mục)."""
+    if not local_out_dir.is_dir():
+        return []
+    files = sorted(p for p in local_out_dir.iterdir() if p.is_file())
+    if folder_name == social_folder_name:
+        return [p for p in files if p.suffix.lower() in (".jpg", ".jpeg")]
+    if folder_name == web_folder_name:
+        return [p for p in files if p.suffix.lower() == ".webp"]
+    return files
+
+
+def token_has_required_scopes(token_file: str | Path, required_scopes: list[str]) -> bool:
+    """Kiểm tra trực tiếp field `scopes` lưu trong `token.json` có đủ quyền yêu cầu không.
+
+    Tránh bẫy `Credentials.from_authorized_user_file(path, scopes)` có thể ghi đè
+    danh sách scopes hiển thị thay vì phản ánh đúng quyền thực tế đã cấp.
+    """
+    path = Path(token_file)
+    if not path.exists():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        granted = set(data.get("scopes") or [])
+    except Exception:
+        return False
+
+    # Scope đầy đủ `drive` bao hàm luôn `drive.readonly`
+    full_drive = "https://www.googleapis.com/auth/drive"
+    if full_drive in granted:
+        return True
+    return set(required_scopes).issubset(granted)
+
+
 class LocalScanner:
     """Quét đệ quy thư mục Local (hoặc Google Drive for Desktop)."""
 
@@ -373,11 +465,20 @@ class GoogleDriveHandler:
 
         creds: Optional[Credentials] = None
         if self.token_file.exists():
-            try:
-                creds = Credentials.from_authorized_user_file(str(self.token_file), self.scopes)
-            except Exception as exc:
-                logger.warning("Không đọc được %s (%s). Sẽ xác thực lại.", self.token_file, exc)
+            if not token_has_required_scopes(self.token_file, self.scopes):
+                logger.warning(
+                    "File '%s' chưa có đủ quyền %s (đang là token chỉ đọc). "
+                    "Sẽ mở trình duyệt để xác thực lại quyền ghi/upload...",
+                    self.token_file,
+                    self.scopes,
+                )
                 creds = None
+            else:
+                try:
+                    creds = Credentials.from_authorized_user_file(str(self.token_file), self.scopes)
+                except Exception as exc:
+                    logger.warning("Không đọc được %s (%s). Sẽ xác thực lại.", self.token_file, exc)
+                    creds = None
 
         if not creds or not creds.valid:
             if creds and creds.expired and creds.refresh_token:
@@ -732,53 +833,429 @@ class GoogleDriveHandler:
         self,
         batch: ProductBatch,
         output_folder_names: list[str],
-    ) -> int:
-        """Upload các thư mục kết quả (_output_web, _output_social) ngược lên Drive."""
+        progress_cb: Optional[Callable[[str], None]] = None,
+        return_details: bool = False,
+        web_folder_name: str = "_output_web",
+        social_folder_name: str = "_output_social",
+    ) -> int | dict[str, Any]:
+        """Upload các thư mục kết quả (_output_social / _output_web) ngược lên Drive.
+
+        - Kiểm tra quyền `canAddChildren` trước khi tạo thư mục/upload.
+        - Smart Sync chống tạo file trùng:
+          * Chưa có file cùng tên (`trashed = false`) -> `files().create()`
+          * Đã có và khớp `md5Checksum` -> bỏ qua (`skipped_md5`)
+          * Đã có nhưng khác `md5Checksum` -> `files().update()` ghi đè file cũ
+        - Nếu thiếu thư mục/file ở local (lệch định dạng), bỏ qua nhẹ nhàng kèm cảnh báo.
+        """
+        details: dict[str, Any] = {
+            "uploaded_files": 0,
+            "created_files": 0,
+            "updated_files": 0,
+            "skipped_md5": 0,
+            "errors": 0,
+            "error_details": [],
+            "warnings": [],
+            "file_statuses": {},
+        }
         if not batch.remote_product_folder_id:
-            return 0
+            return details if return_details else 0
 
         from googleapiclient.http import MediaFileUpload
 
         service = self.authenticate()
-        uploaded_count = 0
+
+        # Kiểm tra quyền ghi vào thư mục sản phẩm
+        meta = self._execute_with_retry(
+            lambda: service.files()
+            .get(
+                fileId=batch.remote_product_folder_id,
+                fields="name, capabilities(canAddChildren)",
+                supportsAllDrives=True,
+            )
+            .execute(),
+            f"kiểm tra quyền ghi Drive cho {batch.product_folder}",
+        )
+        caps = meta.get("capabilities", {}) or {}
+        if caps.get("canAddChildren") is False:
+            raise PermissionError(
+                f"Tài khoản không có quyền Chỉnh sửa / Upload (canAddChildren=False) "
+                f"vào thư mục Drive '{batch.product_folder}' ({batch.remote_product_folder_id})."
+            )
 
         for folder_name in output_folder_names:
             local_out_dir = batch.product_dir / folder_name
-            if not local_out_dir.exists():
+            files_to_sync = _iter_output_files(
+                local_out_dir,
+                folder_name,
+                web_folder_name=web_folder_name,
+                social_folder_name=social_folder_name,
+            )
+            if not files_to_sync:
+                warn_msg = (
+                    f"Bỏ qua upload '{batch.product_folder}/{folder_name}': "
+                    "không tìm thấy file phù hợp ở local."
+                )
+                logger.warning("%s", warn_msg)
+                details["warnings"].append(warn_msg)
                 continue
 
+            fmt_key = (
+                "webp"
+                if folder_name == web_folder_name
+                else ("jpg" if folder_name == social_folder_name else folder_name)
+            )
             remote_out_id = self._get_or_create_subfolder(
                 batch.remote_product_folder_id, folder_name
             )
             existing = {
-                str(c.get("name")): str(c.get("id"))
+                str(c.get("name")): (str(c.get("id")), (c.get("md5Checksum") or "").lower())
                 for c in self.list_children(remote_out_id)
                 if c.get("mimeType") != DRIVE_FOLDER_MIME
             }
 
-            for file_path in sorted(local_out_dir.iterdir()):
-                if not file_path.is_file():
-                    continue
-                mime_type = (
-                    "image/webp" if file_path.suffix.lower() == ".webp" else "image/jpeg"
-                )
-                media = MediaFileUpload(str(file_path), mimetype=mime_type, resumable=True)
-                if file_path.name in existing:
-                    file_id = existing[file_path.name]
-                    self._execute_with_retry(
-                        lambda fid=file_id, m=media: service.files()
-                        .update(fileId=fid, media_body=m, supportsAllDrives=True)
-                        .execute(),
-                        f"cập nhật {file_path.name} lên Drive",
-                    )
-                else:
-                    body = {"name": file_path.name, "parents": [remote_out_id]}
-                    self._execute_with_retry(
-                        lambda b=body, m=media: service.files()
-                        .create(body=b, media_body=m, fields="id", supportsAllDrives=True)
-                        .execute(),
-                        f"upload {file_path.name} lên Drive",
-                    )
-                uploaded_count += 1
+            for file_path in files_to_sync:
+                label = f"{batch.product_folder}/{folder_name}/{file_path.name}"
+                try:
+                    local_md5 = compute_md5(file_path)
+                    if file_path.name in existing:
+                        file_id, remote_md5 = existing[file_path.name]
+                        if remote_md5 and remote_md5 == local_md5:
+                            details["skipped_md5"] += 1
+                            details["file_statuses"].setdefault(file_path.stem, {})[fmt_key] = "skipped_md5"
+                            logger.debug("Bỏ qua upload (khớp MD5 trên Drive): %s", label)
+                            continue
+                        mime_type = (
+                            "image/webp" if file_path.suffix.lower() == ".webp" else "image/jpeg"
+                        )
+                        if progress_cb:
+                            progress_cb(f"Đang cập nhật lên Drive: {label}")
+                        media = MediaFileUpload(str(file_path), mimetype=mime_type, resumable=True)
+                        self._execute_with_retry(
+                            lambda fid=file_id, m=media: service.files()
+                            .update(fileId=fid, media_body=m, supportsAllDrives=True)
+                            .execute(),
+                            f"cập nhật {file_path.name} lên Drive",
+                        )
+                        details["updated_files"] += 1
+                        details["uploaded_files"] += 1
+                        details["file_statuses"].setdefault(file_path.stem, {})[fmt_key] = "updated"
+                    else:
+                        mime_type = (
+                            "image/webp" if file_path.suffix.lower() == ".webp" else "image/jpeg"
+                        )
+                        if progress_cb:
+                            progress_cb(f"Đang upload lên Drive: {label}")
+                        media = MediaFileUpload(str(file_path), mimetype=mime_type, resumable=True)
+                        body = {"name": file_path.name, "parents": [remote_out_id]}
+                        self._execute_with_retry(
+                            lambda b=body, m=media: service.files()
+                            .create(body=b, media_body=m, fields="id", supportsAllDrives=True)
+                            .execute(),
+                            f"upload {file_path.name} lên Drive",
+                        )
+                        details["created_files"] += 1
+                        details["uploaded_files"] += 1
+                        details["file_statuses"].setdefault(file_path.stem, {})[fmt_key] = "created"
+                except Exception as exc:
+                    details["errors"] += 1
+                    details["error_details"].append(f"{label}: {exc}")
+                    details["file_statuses"].setdefault(file_path.stem, {})[fmt_key] = "error"
+                    logger.error("Lỗi upload '%s': %s", label, exc)
 
-        return uploaded_count
+        if details["skipped_md5"] or details["updated_files"]:
+            logger.info(
+                "Drive upload (%s): tạo mới %d, cập nhật %d, bỏ qua %d file khớp MD5.",
+                batch.product_folder,
+                details["created_files"],
+                details["updated_files"],
+                details["skipped_md5"],
+            )
+        return details if return_details else int(details["uploaded_files"])
+
+    def upload_local_outputs_only(
+        self,
+        local_root: str | Path,
+        drive_url_or_id: str,
+        output_folder_names: list[str] | None = None,
+        dry_run: bool = False,
+        dry_run_limit: int = 1,
+        create_missing_folders: bool = False,
+        progress_cb: Optional[Callable[[int, int, str], None]] = None,
+        status_cb: Optional[Callable[[str], None]] = None,
+        web_folder_name: str = "_output_web",
+        social_folder_name: str = "_output_social",
+    ) -> dict[str, Any]:
+        """Chỉ upload các thư mục kết quả đã xử lý sẵn ở local lên Drive (Smart Sync).
+
+        Không tải ảnh gốc, không chạy tách nền/AI. Tự động bỏ qua file khớp MD5,
+        ghi đè (`files().update()`) nếu khác MD5, và cảnh báo nhẹ nhàng nếu lệch định dạng.
+        """
+        local_base = Path(local_root).expanduser().resolve()
+        if not local_base.exists():
+            raise FileNotFoundError(f"Thư mục local chứa ảnh đã xử lý không tồn tại: {local_base}")
+
+        out_names = list(output_folder_names) if output_folder_names else [social_folder_name, web_folder_name]
+        out_name_set = set(out_names)
+        known_out_set = out_name_set | {web_folder_name, social_folder_name}
+        skip_walk = known_out_set | {self.raw_folder_name, "__pycache__", ".git"}
+
+        # 1. Tìm các thư mục sản phẩm local có chứa thư mục output theo đúng định dạng đang chọn
+        local_products: list[tuple[str, Path]] = []
+        if any(_iter_output_files(local_base / on, on, web_folder_name, social_folder_name) for on in out_names):
+            local_products.append((local_base.name, local_base))
+        else:
+            for dirpath, dirnames, _ in os.walk(local_base):
+                cur = Path(dirpath)
+                has_output = any(
+                    d in out_name_set
+                    and bool(_iter_output_files(cur / d, d, web_folder_name, social_folder_name))
+                    for d in dirnames
+                )
+                if has_output and cur != local_base:
+                    rel_name = cur.relative_to(local_base).as_posix()
+                    local_products.append((rel_name, cur))
+                    dirnames[:] = []
+                else:
+                    dirnames[:] = sorted(d for d in dirnames if d not in skip_walk and not d.startswith("."))
+
+        local_products.sort(key=lambda item: item[0].lower())
+        if dry_run and dry_run_limit > 0:
+            local_products = local_products[:dry_run_limit]
+
+        # Tính tổng số file cần kiểm tra/upload
+        total_files = 0
+        for _, prod_dir in local_products:
+            for on in out_names:
+                total_files += len(
+                    _iter_output_files(prod_dir / on, on, web_folder_name, social_folder_name)
+                )
+
+        result: dict[str, Any] = {
+            "total_folders": len(local_products),
+            "matched_folders": 0,
+            "unmatched_folders": [],
+            "total_files": total_files,
+            "uploaded_files": 0,
+            "created_files": 0,
+            "updated_files": 0,
+            "skipped_md5": 0,
+            "errors": 0,
+            "error_details": [],
+            "warnings": [],
+            "file_records": [],
+        }
+
+        if not local_products or total_files == 0:
+            warn_msg = (
+                f"Không tìm thấy file ảnh hợp lệ trong {out_names} tại '{local_base}' "
+                "(kiểm tra lại định dạng Upload so với định dạng đã xuất)."
+            )
+            logger.warning("%s", warn_msg)
+            result["warnings"].append(warn_msg)
+            if status_cb:
+                status_cb(warn_msg)
+            return result
+
+        # 2. Xác thực & lập map thư mục con trực tiếp trên Google Drive đích
+        root_folder_id = extract_drive_folder_id(drive_url_or_id)
+        if status_cb:
+            status_cb(f"Đang quét danh sách thư mục trên Google Drive ({root_folder_id})...")
+        service = self.authenticate()
+
+        from googleapiclient.http import MediaFileUpload
+
+        remote_children = self.list_children(root_folder_id)
+        remote_map: dict[str, str] = {
+            _sanitize_path_segment(str(c.get("name", ""))).lower(): str(c["id"])
+            for c in remote_children
+            if c.get("mimeType") == DRIVE_FOLDER_MIME
+        }
+
+        done = 0
+        for product_rel, prod_dir in local_products:
+            leaf_name = prod_dir.name
+            remote_prod_id = remote_map.get(_sanitize_path_segment(leaf_name).lower())
+
+            if not remote_prod_id:
+                if create_missing_folders:
+                    remote_prod_id = self._get_or_create_subfolder(root_folder_id, leaf_name)
+                    remote_map[_sanitize_path_segment(leaf_name).lower()] = remote_prod_id
+                else:
+                    result["unmatched_folders"].append(product_rel)
+                    logger.warning("Không tìm thấy thư mục tương ứng trên Drive cho '%s'.", product_rel)
+                    for on in out_names:
+                        done += len(
+                            _iter_output_files(prod_dir / on, on, web_folder_name, social_folder_name)
+                        )
+                    if progress_cb:
+                        progress_cb(done, total_files, f"Bỏ qua (không khớp trên Drive): {product_rel}")
+                    continue
+
+            # Kiểm tra quyền ghi vào thư mục sản phẩm trên Drive
+            try:
+                meta = self._execute_with_retry(
+                    lambda rid=remote_prod_id: service.files()
+                    .get(
+                        fileId=rid,
+                        fields="name, capabilities(canAddChildren)",
+                        supportsAllDrives=True,
+                    )
+                    .execute(),
+                    f"kiểm tra quyền ghi Drive cho {product_rel}",
+                )
+                caps = meta.get("capabilities", {}) or {}
+                if caps.get("canAddChildren") is False:
+                    raise PermissionError(
+                        f"Thư mục '{product_rel}' ({remote_prod_id}) chỉ có quyền xem (canAddChildren=False)."
+                    )
+            except Exception as exc:
+                result["errors"] += 1
+                result["error_details"].append(f"{product_rel}: {exc}")
+                logger.error("Lỗi quyền Drive ở '%s': %s", product_rel, exc)
+                for on in out_names:
+                    for fp in _iter_output_files(prod_dir / on, on, web_folder_name, social_folder_name):
+                        done += 1
+                        result["file_records"].append(
+                            {
+                                "product_folder": product_rel,
+                                "output_basename": fp.stem,
+                                "upload_status": "Upload Error",
+                                "web_size_kb": round(fp.stat().st_size / 1024.0, 2) if on == web_folder_name else "",
+                                "social_size_kb": round(fp.stat().st_size / 1024.0, 2) if on == social_folder_name else "",
+                                "warnings": "upload_permission_error",
+                                "notes": str(exc),
+                            }
+                        )
+                if progress_cb:
+                    progress_cb(done, total_files, f"Lỗi quyền: {product_rel}")
+                continue
+
+            result["matched_folders"] += 1
+            prod_outcomes: dict[str, dict[str, str]] = {}
+            prod_sizes: dict[str, dict[str, float]] = {}
+            prod_notes: dict[str, list[str]] = {}
+
+            for on in out_names:
+                local_out_dir = prod_dir / on
+                files_to_sync = _iter_output_files(
+                    local_out_dir, on, web_folder_name, social_folder_name
+                )
+                if not files_to_sync:
+                    warn_msg = (
+                        f"Bỏ qua '{product_rel}/{on}': không có file phù hợp để upload."
+                    )
+                    logger.warning("%s", warn_msg)
+                    result["warnings"].append(warn_msg)
+                    continue
+
+                fmt_key = (
+                    "webp"
+                    if on == web_folder_name
+                    else ("jpg" if on == social_folder_name else on)
+                )
+
+                try:
+                    remote_out_id = self._get_or_create_subfolder(remote_prod_id, on)
+                    existing = {
+                        str(c.get("name")): (str(c.get("id")), (c.get("md5Checksum") or "").lower())
+                        for c in self.list_children(remote_out_id)
+                        if c.get("mimeType") != DRIVE_FOLDER_MIME
+                    }
+                except Exception as exc:
+                    result["errors"] += 1
+                    result["error_details"].append(f"{product_rel}/{on}: {exc}")
+                    logger.error("Lỗi tạo/đọc thư mục '%s/%s': %s", product_rel, on, exc)
+                    for fp in files_to_sync:
+                        prod_outcomes.setdefault(fp.stem, {})[fmt_key] = "error"
+                        prod_notes.setdefault(fp.stem, []).append(str(exc))
+                        done += 1
+                    if progress_cb:
+                        progress_cb(done, total_files, f"Lỗi thư mục: {product_rel}/{on}")
+                    continue
+
+                for file_path in files_to_sync:
+                    label = f"{product_rel}/{on}/{file_path.name}"
+                    prod_sizes.setdefault(file_path.stem, {})[fmt_key] = round(
+                        file_path.stat().st_size / 1024.0, 2
+                    )
+                    try:
+                        local_md5 = compute_md5(file_path)
+                        if file_path.name in existing:
+                            file_id, remote_md5 = existing[file_path.name]
+                            if remote_md5 and remote_md5 == local_md5:
+                                result["skipped_md5"] += 1
+                                prod_outcomes.setdefault(file_path.stem, {})[fmt_key] = "skipped_md5"
+                                done += 1
+                                if progress_cb:
+                                    progress_cb(done, total_files, f"Bỏ qua (đã có MD5): {label}")
+                                continue
+                            mime_type = (
+                                "image/webp" if file_path.suffix.lower() == ".webp" else "image/jpeg"
+                            )
+                            if status_cb:
+                                status_cb(f"Đang cập nhật: {label}")
+                            media = MediaFileUpload(str(file_path), mimetype=mime_type, resumable=True)
+                            self._execute_with_retry(
+                                lambda fid=file_id, m=media: service.files()
+                                .update(fileId=fid, media_body=m, supportsAllDrives=True)
+                                .execute(),
+                                f"cập nhật {label} lên Drive",
+                            )
+                            result["updated_files"] += 1
+                            result["uploaded_files"] += 1
+                            prod_outcomes.setdefault(file_path.stem, {})[fmt_key] = "updated"
+                            prod_notes.setdefault(file_path.stem, []).append(f"updated_{fmt_key}")
+                        else:
+                            mime_type = (
+                                "image/webp" if file_path.suffix.lower() == ".webp" else "image/jpeg"
+                            )
+                            if status_cb:
+                                status_cb(f"Đang upload: {label}")
+                            media = MediaFileUpload(str(file_path), mimetype=mime_type, resumable=True)
+                            body = {"name": file_path.name, "parents": [remote_out_id]}
+                            self._execute_with_retry(
+                                lambda b=body, m=media: service.files()
+                                .create(body=b, media_body=m, fields="id", supportsAllDrives=True)
+                                .execute(),
+                                f"upload {label} lên Drive",
+                            )
+                            result["created_files"] += 1
+                            result["uploaded_files"] += 1
+                            prod_outcomes.setdefault(file_path.stem, {})[fmt_key] = "created"
+                            prod_notes.setdefault(file_path.stem, []).append(f"created_{fmt_key}")
+                    except Exception as exc:
+                        result["errors"] += 1
+                        result["error_details"].append(f"{label}: {exc}")
+                        prod_outcomes.setdefault(file_path.stem, {})[fmt_key] = "error"
+                        prod_notes.setdefault(file_path.stem, []).append(str(exc))
+                        logger.error("Lỗi upload '%s': %s", label, exc)
+                    finally:
+                        done += 1
+                        if progress_cb:
+                            progress_cb(done, total_files, label)
+
+            for stem in sorted(prod_outcomes.keys()):
+                outcomes = prod_outcomes[stem]
+                sizes = prod_sizes.get(stem, {})
+                result["file_records"].append(
+                    {
+                        "product_folder": product_rel,
+                        "output_basename": stem,
+                        "upload_status": format_upload_status(outcomes),
+                        "web_size_kb": sizes.get("webp", ""),
+                        "social_size_kb": sizes.get("jpg", ""),
+                        "warnings": "",
+                        "notes": "; ".join(prod_notes.get(stem, [])),
+                    }
+                )
+
+        logger.info(
+            "Upload-only hoàn tất: folders=%d/%d, created=%d, updated=%d, skipped_md5=%d, errors=%d",
+            result["matched_folders"],
+            result["total_folders"],
+            result["created_files"],
+            result["updated_files"],
+            result["skipped_md5"],
+            result["errors"],
+        )
+        return result
