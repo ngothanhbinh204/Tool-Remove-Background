@@ -26,11 +26,19 @@ from drive_handler import (
     LocalScanner,
     deduplicate_folder_images,
     extract_drive_folder_id,
+    image_priority_sort_key,
     is_supported_image,
 )
 from image_processor import (
+    BackgroundRemover,
+    apply_interior_unsharp_mask,
+    classify_background_branch,
     clean_output_basename,
+    guided_filter_alpha,
     is_pure_white_background,
+    refine_gray_halo_rim,
+    resize_rgba_premultiplied,
+    smooth_alpha_mask,
 )
 from main import BatchProcessor, load_config
 
@@ -68,8 +76,8 @@ class _MockDriveService:
 def _draw_jar_on_gray_bg(path: Path, size: tuple[int, int] = (1400, 1200)) -> None:
     """Tạo ảnh giả lập hũ mỹ phẩm màu trắng mờ có nắp & nhãn chữ trên nền xám studio."""
     w, h = size
-    # Nền xám gradient studio
-    y_grad = np.linspace(185, 220, h, dtype=np.uint8)[:, None]
+    # Nền xám sáng gradient studio đồng nhất (giống ảnh thật Branch B)
+    y_grad = np.linspace(222, 232, h, dtype=np.uint8)[:, None]
     bg = np.repeat(np.repeat(y_grad, w, axis=1)[:, :, None], 3, axis=2)
     img = Image.fromarray(bg, mode="RGB")
     draw = ImageDraw.Draw(img)
@@ -281,6 +289,241 @@ class TestUnitHelpers(unittest.TestCase):
         finally:
             shutil.rmtree(ws, ignore_errors=True)
 
+    def test_classify_background_branch(self) -> None:
+        # 1. Nhánh 1 — true_dark_bg: nền đen thực sự (V ~ 10–40) ở >=3/4 góc & viền
+        dark = np.full((300, 300, 3), 12, dtype=np.uint8)
+        dark[80:220, 80:220] = [210, 210, 210]
+        branch_d, corners_d, _ = classify_background_branch(dark)
+        self.assertEqual(branch_d, "true_dark_bg")
+        self.assertEqual(corners_d, [])
+
+        # Ảnh đen có 1 góc sáng nhẹ nhưng 3/4 góc & >70% viền vẫn tối -> true_dark_bg
+        dark3 = np.full((300, 300, 3), 30, dtype=np.uint8)
+        dark3[-40:, -40:] = [180, 150, 130]
+        branch_d3, _, _ = classify_background_branch(dark3)
+        self.assertEqual(branch_d3, "true_dark_bg")
+
+        # 2. Nhánh 2 — light_gray_studio:
+        # 4/4 góc nền xám sáng studio
+        gray4 = np.full((300, 300, 3), 230, dtype=np.uint8)
+        branch, corners, _ = classify_background_branch(gray4)
+        self.assertEqual(branch, "light_gray_studio")
+        self.assertEqual(len(corners), 4)
+
+        # 3/4 góc xám sáng, 1 góc dưới phải là cổ tay (giống a2101-03-spec-raw.jpg)
+        gray3 = np.full((300, 300, 3), 230, dtype=np.uint8)
+        gray3[-60:, -60:] = [166, 130, 108]
+        branch3, corners3, _ = classify_background_branch(gray3)
+        self.assertEqual(branch3, "light_gray_studio")
+        self.assertEqual(corners3, [0, 1, 2])
+
+        # Nền xám trung bình (V ~ 155–165) có bàn tay chạm đáy che 2 góc dưới -> ưu tiên 2 góc trên
+        med_gray = np.full((300, 300, 3), 160, dtype=np.uint8)
+        med_gray[220:, :] = [195, 145, 115]
+        branch_mg, corners_mg, _ = classify_background_branch(med_gray)
+        self.assertEqual(branch_mg, "light_gray_studio")
+        self.assertEqual(corners_mg, [0, 1])
+
+        # Ảnh nền xám có badge đỏ ở góc TL (kiểu dv030v2-04-application-raw.webp)
+        badge_gray = np.full((300, 300, 3), 224, dtype=np.uint8)
+        badge_gray[:35, :35] = [210, 35, 35]
+        branch_bg, corners_bg, _ = classify_background_branch(badge_gray)
+        self.assertEqual(branch_bg, "light_gray_studio")
+        self.assertGreaterEqual(len(corners_bg), 2)
+
+        # 3. Nhánh 3 — other_complex: nền màu bão hòa cao KHÔNG được vào true_dark_bg
+        pink_bg = np.full((300, 300, 3), [230, 150, 170], dtype=np.uint8)
+        branch_p, corners_p, _ = classify_background_branch(pink_bg)
+        self.assertEqual(branch_p, "other_complex")
+        self.assertEqual(corners_p, [])
+
+    def test_smooth_alpha_mask_and_premultiplied_resize(self) -> None:
+        # Tạo vòng tròn nhị phân có bậc thang răng cưa
+        alpha = np.zeros((200, 200), dtype=np.uint8)
+        yy, xx = np.ogrid[:200, :200]
+        alpha[(xx - 100) ** 2 + (yy - 100) ** 2 <= 60**2] = 255
+
+        smoothed = smooth_alpha_mask(alpha, smoothness=1.0)
+        self.assertEqual(smoothed.shape, alpha.shape)
+        self.assertEqual(int(smoothed[100, 100]), 255)
+        self.assertEqual(int(smoothed[5, 5]), 0)
+        # Có vùng chuyển tiếp bán trong suốt khử răng cưa
+        self.assertGreater(int(np.sum((smoothed > 10) & (smoothed < 245))), 50)
+
+        # Kiểm tra Premultiplied Alpha không kéo viền đen vào biên chủ thể trắng
+        rgba_arr = np.zeros((100, 100, 4), dtype=np.uint8)
+        rgba_arr[20:80, 20:80, :3] = 255
+        rgba_arr[20:80, 20:80, 3] = 255
+        resized = resize_rgba_premultiplied(Image.fromarray(rgba_arr, mode="RGBA"), 50, 50)
+        res_np = np.array(resized)
+        edge_pixels = res_np[:, :, 3]
+        semi = (edge_pixels > 20) & (edge_pixels < 235)
+        if np.any(semi):
+            # RGB tại biên bán trong suốt phải giữ gần 255, không bị tối sẫm bởi nền đen RGB=0
+            self.assertGreater(float(np.mean(res_np[semi, :3])), 235.0)
+
+    def test_interior_unsharp_mask_preserves_rim(self) -> None:
+        arr = np.full((120, 120, 4), 0, dtype=np.uint8)
+        arr[20:100, 20:100, 3] = 255
+        arr[20:100, 20:100, :3] = 180
+        # Tạo sọc tương phản cao ngay trên viền ngoài cùng (20..22) VÀ ở lõi giữa (58..62)
+        arr[20:100, 20:22, :3] = 40
+        arr[50:70, 58:62, :3] = 40
+
+        orig_img = Image.fromarray(arr, mode="RGBA")
+        sharp_img = apply_interior_unsharp_mask(orig_img, radius=1.2, percent=120, threshold=2, erode_px=3)
+        sharp_arr = np.array(sharp_img)
+
+        # Viền ngoài (cột 20..21) phải giữ nguyên không bị làm gắt/răng cưa
+        self.assertTrue(np.array_equal(sharp_arr[20:100, 20:22, :3], arr[20:100, 20:22, :3]))
+        # Lõi bên trong (cột 57..63) phải có thay đổi do Unsharp Mask
+        self.assertFalse(np.array_equal(sharp_arr[55:65, 57:63, :3], arr[55:65, 57:63, :3]))
+
+    def test_priority_sorting_and_hero_only(self) -> None:
+        ws = PROJECT_ROOT / "test_workspace_prio"
+        if ws.exists():
+            shutil.rmtree(ws)
+        raw = ws / "a2101-paper-trail" / "_raw_original"
+        raw.mkdir(parents=True, exist_ok=True)
+        try:
+            for name in [
+                "a2101-02-swatch-raw.png",
+                "a2101-04-application-raw.jpg",
+                "a2101-03-spec-raw.jpg",
+                "a2101-01-hero-raw.jpg",
+            ]:
+                _draw_small_bottle_pure_white(raw / name, (80, 80))
+
+            scanner = LocalScanner()
+            all_batches = scanner.scan(ws)
+            names = [it.original_filename for it in all_batches[0].items]
+            self.assertEqual(
+                names,
+                [
+                    "a2101-01-hero-raw.jpg",
+                    "a2101-03-spec-raw.jpg",
+                    "a2101-04-application-raw.jpg",
+                    "a2101-02-swatch-raw.png",
+                ],
+            )
+            self.assertEqual(image_priority_sort_key("a2101-01-hero-raw.jpg")[0], 0)
+
+            hero_batches = scanner.scan(ws, hero_only=True)
+            hero_names = [it.original_filename for it in hero_batches[0].items]
+            self.assertEqual(hero_names, ["a2101-01-hero-raw.jpg"])
+        finally:
+            shutil.rmtree(ws, ignore_errors=True)
+
+    def test_keep_dark_background_format_only(self) -> None:
+        from image_processor import ImagePipeline
+
+        ws = PROJECT_ROOT / "test_workspace_dark"
+        if ws.exists():
+            shutil.rmtree(ws)
+        ws.mkdir(parents=True, exist_ok=True)
+        try:
+            # Ảnh hũ nền đen chữ nhật (không vuông) để kiểm tra cả pad 1:1 lẫn giữ nền đen
+            dark_path = ws / "a2101-02-swatch-raw.png"
+            img = Image.new("RGB", (1400, 1000), (8, 8, 10))
+            draw = ImageDraw.Draw(img)
+            draw.rounded_rectangle([500, 260, 900, 760], radius=30, fill=(210, 130, 125))
+            img.save(dark_path, format="PNG")
+
+            cfg = load_config(PROJECT_ROOT / "config.yaml")
+            cfg["background_removal"]["keep_dark_background"] = True
+            cfg["upscale_sharpen"]["enable_ai_upscale"] = False
+            pipe = ImagePipeline(cfg)
+
+            res = pipe.process_image(dark_path, ws, dark_path.name)
+            self.assertEqual(res.status, "Success")
+            self.assertEqual(res.bg_removed, "Kept Dark BG (Format Only)")
+            self.assertEqual(res.placement_mode, "keep_dark_bg (padded 1:1)")
+            self.assertTrue(res.web_path and res.web_path.exists())
+            self.assertTrue(res.social_path and res.social_path.exists())
+
+            with Image.open(res.web_path) as wi:
+                self.assertEqual(wi.size, (1080, 1080))
+                arr = np.array(wi.convert("RGB"))
+                # Góc ảnh phải giữ nguyên nền đen, KHÔNG chuyển thành #FFFFFF
+                self.assertLess(float(np.mean(arr[:20, :20])), 25.0)
+                self.assertLess(float(np.mean(arr[-20:, -20:])), 25.0)
+
+            # Ảnh nền màu bão hòa (other_complex) KHÔNG ĐƯỢC bỏ qua tách nền dù keep_dark_background=True
+            pink_path = ws / "pink-bg-raw.png"
+            pink = Image.new("RGB", (400, 400), (230, 150, 170))
+            ImageDraw.Draw(pink).rectangle([120, 120, 280, 280], fill=(255, 255, 255))
+            pink.save(pink_path, format="PNG")
+            called = {"flag": False}
+
+            def _mock_remove_with_branch(pil_rgb: Image.Image, branch: str, qualifying_corners: list[int], bg_lab: np.ndarray):
+                called["flag"] = True
+                self.assertEqual(branch, "other_complex")
+                rgba = pil_rgb.convert("RGBA")
+                a = np.zeros((pil_rgb.height, pil_rgb.width), dtype=np.uint8)
+                a[120:280, 120:280] = 255
+                rgba.putalpha(Image.fromarray(a, mode="L"))
+                return rgba, "mock_model", ["branch:C_other_complex"], []
+
+            pipe.bg_remover.remove_with_branch = _mock_remove_with_branch  # type: ignore[method-assign]
+            res_pink = pipe.process_image(pink_path, ws, pink_path.name)
+            self.assertTrue(called["flag"], "Nhánh other_complex phải chạy tách nền, không được skip!")
+            self.assertNotEqual(res_pink.bg_removed, "Kept Dark BG (Format Only)")
+        finally:
+            shutil.rmtree(ws, ignore_errors=True)
+
+    def test_conditional_hand_rescue_and_guided_filter(self) -> None:
+        # 1. Guided Filter giữ đúng shape & ép mượt biên mask
+        guide = np.full((120, 120, 3), 225, dtype=np.uint8)
+        guide[30:90, 30:90] = [210, 160, 130]
+        rough_alpha = np.zeros((120, 120), dtype=np.uint8)
+        rough_alpha[28:92, 28:92] = 255
+        gf_out = guided_filter_alpha(guide, rough_alpha, radius=4, eps=1e-3)
+        self.assertEqual(gf_out.shape, rough_alpha.shape)
+        self.assertGreater(int(gf_out[60, 60]), 240)
+        self.assertLess(int(gf_out[5, 5]), 15)
+
+        # 2. refine_gray_halo_rim khử pixel viền xám bão hòa thấp, giữ nguyên lõi da
+        bg_lab = np.array([228.0, 128.0, 128.0], dtype=np.float32)
+        test_rgb = np.full((120, 120, 3), 225, dtype=np.uint8)
+        test_rgb[32:88, 32:88] = [205, 155, 125]
+        alpha_halo = np.zeros((120, 120), dtype=np.uint8)
+        alpha_halo[30:90, 30:90] = 255  # 2px viền xám ở ngoài da
+        refined = refine_gray_halo_rim(test_rgb, alpha_halo, bg_lab, {})
+        self.assertEqual(int(refined[30, 60]), 0, "Viền xám ngoài cùng phải bị cắt sạch")
+        self.assertEqual(int(refined[60, 60]), 255, "Lõi da phải được giữ nguyên")
+
+        # 3. Conditional Rescue:
+        # Case A — model chính giữ >= 75% da -> KHÔNG gọi u2net_human_seg
+        cfg = load_config(PROJECT_ROOT / "config.yaml")["background_removal"]
+        cfg["edge_decontamination"] = False
+        rem = BackgroundRemover(cfg)
+        hand_img = Image.fromarray(test_rgb, mode="RGB")
+        human_called = {"count": 0}
+
+        def _fake_ensure_human() -> Any:
+            human_called["count"] += 1
+            return None
+
+        good_mask = np.zeros((120, 120), dtype=np.uint8)
+        good_mask[32:88, 32:88] = 255
+        rem._ensure_human_session = _fake_ensure_human  # type: ignore[method-assign]
+        rem._run_product_mask = lambda rgb: (good_mask.copy(), "mock_prod", [])  # type: ignore[method-assign]
+        _, label_ok, notes_ok, _ = rem.remove_with_branch(hand_img, "light_gray_studio", [0, 1, 2, 3], bg_lab)
+        self.assertEqual(label_ok, "mock_prod")
+        self.assertEqual(human_called["count"], 0)
+        self.assertTrue(any("hand_ok_skip_rescue" in n for n in notes_ok))
+
+        # Case B — model chính xóa mất tay (< 75% da) -> KÍCH HOẠT cứu hộ đã co 2px
+        bad_mask = np.zeros((120, 120), dtype=np.uint8)
+        bad_mask[32:40, 50:70] = 255
+        rem._run_product_mask = lambda rgb: (bad_mask.copy(), "mock_prod", [])  # type: ignore[method-assign]
+        out_res, _, notes_res, _ = rem.remove_with_branch(hand_img, "light_gray_studio", [0, 1, 2, 3], bg_lab)
+        self.assertGreaterEqual(human_called["count"], 1)
+        self.assertTrue(any("hand_rescue_triggered" in n for n in notes_res))
+        self.assertTrue(any("skin_tone_protected_no_dilate" in n for n in notes_res))
+        out_a = np.array(out_res.getchannel("A"))
+        self.assertGreater(int(out_a[60, 60]), 180, "Vùng giữa bàn tay phải được cứu hộ!")
+
 
 class TestEndToEndSimulation(unittest.TestCase):
     @classmethod
@@ -371,7 +614,7 @@ class TestEndToEndSimulation(unittest.TestCase):
         rows_pass1 = {r["output_basename"]: r for r in summary1.rows}
         self.assertEqual(rows_pass1["a2101-03-small-whitebg"]["bg_removed"], "No (Pure White)")
         self.assertTrue(rows_pass1["a2101-03-small-whitebg"]["upscaled"].startswith("Yes"))
-        self.assertEqual(rows_pass1["a2101-01-hero"]["bg_removed"], "Yes (isnet-general-use)")
+        self.assertTrue(rows_pass1["a2101-01-hero"]["bg_removed"].startswith("Yes (isnet-general-use"))
         self.assertEqual(rows_pass1["a2101-01-hero"]["placement_mode"], "centered_padded")
         self.assertEqual(rows_pass1["a2101-02-hand-swatch"]["placement_mode"], "anchored (bottom,right)")
 

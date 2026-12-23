@@ -99,6 +99,24 @@ with st.sidebar:
         value=bool(base_cfg.get("background_removal", {}).get("alpha_matting", True)),
         help="Bảo vệ chủ thể màu trắng (móng trắng, hũ trắng mờ) và loại bỏ viền đen/xám.",
     )
+    enable_hand_protection = st.checkbox(
+        "Human/Hand Protection",
+        value=bool(base_cfg.get("background_removal", {}).get("human_hand_protection", True)),
+        help="Chống xóa bàn tay/cổ tay trên nền xám sáng studio bằng Union Mask (Product + u2net_human_seg) và LAB/HSV Flood-Fill.",
+    )
+    keep_dark_bg = st.checkbox(
+        "Keep Dark Background (Skip BG Removal for Dark/Jar Images)",
+        value=bool(base_cfg.get("background_removal", {}).get("keep_dark_background", True)),
+        help="Giữ nguyên nền đen và bóng phản chiếu gốc cho ảnh hũ nền tối (Nhánh A), chỉ chuẩn hóa vuông 1:1 sRGB và xuất WebP/JPG.",
+    )
+    edge_smoothness = st.slider(
+        "Edge Smoothness",
+        min_value=0.0,
+        max_value=2.0,
+        value=float(base_cfg.get("background_removal", {}).get("edge_smoothness", 1.0)),
+        step=0.1,
+        help="Độ mịn viền khử răng cưa (Bilateral + 2x Supersampling AA). 0.0 = tắt, 1.0 = chuẩn.",
+    )
     enable_shadow = st.checkbox(
         "Bóng đổ tiếp xúc mềm (Case 2)",
         value=bool(base_cfg.get("placement", {}).get("contact_shadow_enabled", True)),
@@ -116,6 +134,11 @@ with st.sidebar:
         "Dry-run / Test 1 folder đầu tiên",
         value=True,
         help="Nên chạy thử 1 thư mục sản phẩm trước khi chạy hàng loạt 80+ thư mục.",
+    )
+    hero_only = st.checkbox(
+        "Hero Only Mode",
+        value=bool(base_cfg.get("execution", {}).get("hero_only", False)),
+        help="Chỉ quét và xử lý các ảnh có chứa từ khóa 'hero' trên toàn bộ các thư mục sản phẩm.",
     )
     dry_run_limit = st.number_input(
         "Số folder khi Dry-run",
@@ -148,11 +171,15 @@ def _build_runtime_config() -> dict[str, Any]:
     cfg["background_removal"]["primary_model"] = selected_model
     cfg["background_removal"]["alpha_matting"] = bool(enable_alpha_matting)
     cfg["background_removal"]["edge_decontamination"] = bool(enable_alpha_matting)
+    cfg["background_removal"]["human_hand_protection"] = bool(enable_hand_protection)
+    cfg["background_removal"]["keep_dark_background"] = bool(keep_dark_bg)
+    cfg["background_removal"]["edge_smoothness"] = float(edge_smoothness)
 
     cfg["upscale_sharpen"]["enable_ai_upscale"] = bool(enable_ai_upscale)
 
     cfg["execution"]["dry_run"] = bool(dry_run)
     cfg["execution"]["dry_run_folder_limit"] = int(dry_run_limit)
+    cfg["execution"]["hero_only"] = bool(hero_only)
     cfg["execution"]["resume"] = bool(resume)
     cfg["execution"]["report_path"] = report_path_str.strip() or "processing_report.csv"
     return cfg
@@ -160,11 +187,12 @@ def _build_runtime_config() -> dict[str, Any]:
 
 run_col, info_col = st.columns([1, 3])
 with run_col:
-    start_clicked = st.button("▶️ Bắt đầu xử lý", type="primary", use_container_width=True)
+    start_clicked = st.button("▶️ Bắt đầu xử lý", type="primary", width="stretch")
 with info_col:
     st.info(
-        f"Chế độ hiện tại: **{selected_mode.upper()}** | Kích thước: **{canvas_size}×{canvas_size}px** | "
-        f"Model: **{selected_model}** | Dry-run: **{'BẬT' if dry_run else 'TẮT'}**"
+        f"Chế độ: **{selected_mode.upper()}** | Kích thước: **{canvas_size}×{canvas_size}px** | "
+        f"Model: **{selected_model}** | Keep Dark BG: **{'BẬT' if keep_dark_bg else 'TẮT'}** | "
+        f"Hero Only: **{'BẬT' if hero_only else 'TẮT'}** | Dry-run: **{'BẬT' if dry_run else 'TẮT'}**"
     )
 
 if start_clicked:
@@ -220,18 +248,18 @@ if summary is not None:
         for item in summary.preview_pairs[:max_preview]:
             with st.expander(
                 f"{item['product_folder']} / {item['original_filename']}  "
-                f"— {item['placement_mode']} | Web: {item['web_size_kb']} KB | Social: {item['social_size_kb']} KB",
+                f"— {item['bg_removed']} | {item['placement_mode']} | Web: {item['web_size_kb']} KB | Social: {item['social_size_kb']} KB",
                 expanded=True,
             ):
                 col_before, col_after = st.columns(2)
                 with col_before:
                     st.caption("Ảnh gốc (_raw_original)")
                     if Path(item["original_path"]).exists():
-                        st.image(item["original_path"], use_container_width=True)
+                        st.image(item["original_path"], width="stretch")
                 with col_after:
                     st.caption("Kết quả Web (_output_web .webp)")
                     if Path(item["output_path"]).exists():
-                        st.image(item["output_path"], use_container_width=True)
+                        st.image(item["output_path"], width="stretch")
                 if item.get("warnings"):
                     st.warning(f"Cảnh báo: {item['warnings']}")
 
@@ -256,7 +284,7 @@ if rows:
     if only_warnings:
         filtered = [r for r in filtered if (r.get("warnings") or "").strip()]
 
-    st.dataframe(filtered, use_container_width=True, hide_index=True)
+    st.dataframe(filtered, width="stretch", hide_index=True)
 
     csv_bytes = Path(report_path_str.strip() or "processing_report.csv").read_bytes()
     st.download_button(

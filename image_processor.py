@@ -15,6 +15,7 @@ Gồm 4 bước tuần tự:
 
 from __future__ import annotations
 
+import gc
 import io
 import logging
 import os
@@ -154,6 +155,496 @@ def extract_white_bg_alpha(rgb_np: np.ndarray, threshold: int = 8) -> np.ndarray
 
     # Nếu tất cả component đều nhỏ hơn ngưỡng thì giữ bản cleaned
     return filtered if np.any(filtered > 0) else cleaned
+
+
+def classify_background_branch(
+    rgb_np: np.ndarray,
+    cfg: dict[str, Any] | None = None,
+) -> tuple[str, list[int], np.ndarray]:
+    """Phân loại nền ảnh thành 3 nhánh tách biệt:
+
+    1. `true_dark_bg`      : Nền tối đen thực sự (>= 3/4 góc V<=65, dải viền 5% có
+                             >=70% pixel V<=75 và median V<=60) -> đủ điều kiện Keep Dark BG.
+    2. `light_gray_studio` : Nền xám studio (>= 2 góc, ưu tiên 2 góc trên, V>=135, S<=30,
+                             std<=18, đồng nhất LAB ΔE<=25) -> tách nền #FFFFFF + Hand Protection.
+    3. `other_complex`     : Mọi trường hợp còn lại (nền màu, gradient mạnh, che nhiều góc)
+                             -> LUÔN tách nền #FFFFFF (tự gộp u2net_human_seg nếu thấy vùng da >= 5%).
+
+    Trả về: (branch_name, qualifying_corner_indices, median_bg_lab)
+    """
+    cfg = cfg or {}
+    # Ngưỡng Nhánh 1 — true_dark_bg
+    dark_min_corners = int(cfg.get("dark_bg_min_corners", 3))
+    dark_corner_max_v = float(cfg.get("dark_bg_corner_max_v", 65.0))
+    dark_border_ratio = float(cfg.get("dark_bg_border_width_ratio", 0.05))
+    dark_border_pixel_max_v = float(cfg.get("dark_bg_border_pixel_max_v", 75.0))
+    dark_border_min_frac = float(cfg.get("dark_bg_border_min_fraction", 0.70))
+    dark_border_median_max_v = float(cfg.get("dark_bg_border_median_max_v", 60.0))
+
+    # Ngưỡng Nhánh 2 — light_gray_studio
+    min_v = float(cfg.get("gray_bg_min_v", 135.0))
+    max_s = float(cfg.get("gray_bg_max_s", 30.0))
+    max_std = float(cfg.get("gray_bg_max_std", 18.0))
+    max_de = float(cfg.get("gray_bg_max_de", 25.0))
+    min_corners = int(cfg.get("gray_bg_min_corners", 2))
+
+    h, w = rgb_np.shape[:2]
+    if h < 16 or w < 16:
+        return "other_complex", [], np.zeros(3, dtype=np.float32)
+
+    cs = max(12, min(40, h // 20, w // 20))
+    corners = [
+        rgb_np[:cs, :cs],  # 0: top-left
+        rgb_np[:cs, w - cs :],  # 1: top-right
+        rgb_np[h - cs :, :cs],  # 2: bottom-left
+        rgb_np[h - cs :, w - cs :],  # 3: bottom-right
+    ]
+
+    dark_corner_count = 0
+    gray_candidates: dict[int, np.ndarray] = {}
+
+    for idx, patch in enumerate(corners):
+        hsv_p = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
+        mean_s = float(np.mean(hsv_p[:, :, 1]))
+        mean_v = float(np.mean(hsv_p[:, :, 2]))
+        std_rgb = float(np.std(patch))
+
+        if mean_v <= dark_corner_max_v:
+            dark_corner_count += 1
+
+        if mean_v >= min_v and mean_s <= max_s and std_rgb <= max_std:
+            lab_p = cv2.cvtColor(patch, cv2.COLOR_RGB2LAB).astype(np.float32)
+            gray_candidates[idx] = np.median(lab_p.reshape(-1, 3), axis=0)
+
+    # --- NHÁNH 1: true_dark_bg (điều kiện chặt) ---
+    if dark_corner_count >= dark_min_corners:
+        bw = max(4, int(round(min(h, w) * dark_border_ratio)))
+        bw = min(bw, h // 4, w // 4)
+        # Dùng kênh V = max(R, G, B) trực tiếp để không tốn RAM convert HSV toàn ảnh
+        border_v = np.concatenate(
+            [
+                np.max(rgb_np[:bw, :], axis=-1).ravel(),
+                np.max(rgb_np[h - bw :, :], axis=-1).ravel(),
+                np.max(rgb_np[bw : h - bw, :bw], axis=-1).ravel(),
+                np.max(rgb_np[bw : h - bw, w - bw :], axis=-1).ravel(),
+            ]
+        )
+        dark_border_frac = float(np.mean(border_v <= dark_border_pixel_max_v))
+        dark_border_med = float(np.median(border_v))
+        if dark_border_frac >= dark_border_min_frac and dark_border_med <= dark_border_median_max_v:
+            return "true_dark_bg", [], np.zeros(3, dtype=np.float32)
+
+    # --- NHÁNH 2: light_gray_studio (ưu tiên cụm có 2 góc trên 0, 1) ---
+    if len(gray_candidates) >= min_corners:
+        from itertools import combinations
+
+        best_cluster: list[int] = []
+        best_score: tuple[int, int, int] = (-1, -1, -1)
+        cand_ids = sorted(gray_candidates.keys())
+
+        for size in range(len(cand_ids), min_corners - 1, -1):
+            for combo in combinations(cand_ids, size):
+                ok = True
+                for i in range(size):
+                    for j in range(i + 1, size):
+                        de = float(
+                            np.linalg.norm(gray_candidates[combo[i]] - gray_candidates[combo[j]])
+                        )
+                        if de > max_de:
+                            ok = False
+                            break
+                    if not ok:
+                        break
+                if ok:
+                    has_both_top = 1 if (0 in combo and 1 in combo) else 0
+                    top_count = (1 if 0 in combo else 0) + (1 if 1 in combo else 0)
+                    score = (has_both_top, size, top_count)
+                    if score > best_score:
+                        best_score = score
+                        best_cluster = list(combo)
+
+        if len(best_cluster) >= min_corners:
+            median_bg_lab = np.median(
+                np.stack([gray_candidates[i] for i in best_cluster], axis=0), axis=0
+            ).astype(np.float32)
+            return "light_gray_studio", best_cluster, median_bg_lab
+
+    # --- NHÁNH 3: other_complex (KHÔNG bao giờ bỏ qua tách nền) ---
+    return "other_complex", [], np.zeros(3, dtype=np.float32)
+
+
+def detect_skin_mask(rgb_np: np.ndarray) -> np.ndarray:
+    """Phát hiện vùng da tay đa tông màu (da sáng, trung bình, da tối), loại bỏ xám trung tính."""
+    ycrcb = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2YCrCb)
+    hsv = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2HSV)
+
+    cr = ycrcb[:, :, 1]
+    cb = ycrcb[:, :, 2]
+    sat = hsv[:, :, 1]
+    val = hsv[:, :, 2]
+
+    # Dải da sáng & trung bình + mở rộng cho da ngăm/tối ấm
+    skin_std = (cr >= 133) & (cr <= 180) & (cb >= 75) & (cb <= 132) & (sat >= 22) & (val >= 35)
+    skin_dark = (cr >= 131) & (cr <= 178) & (cb >= 80) & (cb <= 130) & (sat >= 28) & (val >= 25)
+    skin = (skin_std | skin_dark).astype(np.uint8) * 255
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    skin = cv2.morphologyEx(skin, cv2.MORPH_OPEN, kernel)
+    skin = cv2.morphologyEx(skin, cv2.MORPH_CLOSE, kernel)
+    return skin > 0
+
+
+def compute_gray_floodfill_fg_mask(
+    rgb_np: np.ndarray,
+    qualifying_corners: list[int],
+    bg_lab: np.ndarray,
+    cfg: dict[str, Any] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Flood-fill nền xám sáng từ các góc/viền đạt chuẩn trong không gian LAB/HSV.
+
+    Trả về: (fg_mask_u8 [0..255], skin_mask_bool) ở kích thước gốc.
+    """
+    from scipy.ndimage import binary_fill_holes
+
+    cfg = cfg or {}
+    chroma_tol = float(cfg.get("gray_bg_lab_chroma_tol", 7.0))
+    l_tol = float(cfg.get("gray_bg_lab_l_tol", 18.0))
+    max_s = max(float(cfg.get("gray_bg_max_s", 20.0)), 18.0)
+
+    orig_h, orig_w = rgb_np.shape[:2]
+    max_side = 1280
+    scale = min(1.0, max_side / float(max(orig_h, orig_w)))
+    if scale < 1.0:
+        work_w = max(16, int(round(orig_w * scale)))
+        work_h = max(16, int(round(orig_h * scale)))
+        work_rgb = cv2.resize(rgb_np, (work_w, work_h), interpolation=cv2.INTER_AREA)
+    else:
+        work_w, work_h = orig_w, orig_h
+        work_rgb = rgb_np
+
+    skin_work = detect_skin_mask(work_rgb)
+    lab = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    hsv = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2HSV)
+
+    l_dist = np.abs(lab[:, :, 0] - float(bg_lab[0]))
+    chroma_dist = np.sqrt(
+        (lab[:, :, 1] - float(bg_lab[1])) ** 2 + (lab[:, :, 2] - float(bg_lab[2])) ** 2
+    )
+    sat = hsv[:, :, 1]
+
+    bg_candidate = (chroma_dist <= chroma_tol) & (l_dist <= l_tol) & (sat <= max_s) & (~skin_work)
+
+    # Tìm các thành phần liên thông của nền xám chạm viền/góc đạt chuẩn
+    bg_u8 = bg_candidate.astype(np.uint8)
+    num_labels, labels = cv2.connectedComponents(bg_u8, connectivity=4)
+
+    seed_labels: set[int] = set()
+    cs = max(8, min(28, work_h // 20, work_w // 20))
+    corner_slices = {
+        0: (slice(0, cs), slice(0, cs)),
+        1: (slice(0, cs), slice(work_w - cs, work_w)),
+        2: (slice(work_h - cs, work_h), slice(0, cs)),
+        3: (slice(work_h - cs, work_h), slice(work_w - cs, work_w)),
+    }
+    for c_idx in qualifying_corners:
+        ys_sl, xs_sl = corner_slices.get(c_idx, (slice(0, 1), slice(0, 1)))
+        vals = np.unique(labels[ys_sl, xs_sl])
+        for v in vals:
+            if v > 0:
+                seed_labels.add(int(v))
+
+    # Fallback thêm từ 4 biên nếu seed rỗng
+    if not seed_labels:
+        for edge_vals in (
+            labels[0, :],
+            labels[-1, :],
+            labels[:, 0],
+            labels[:, -1],
+        ):
+            for v in np.unique(edge_vals):
+                if v > 0:
+                    seed_labels.add(int(v))
+
+    bg_connected = np.isin(labels, list(seed_labels)) if seed_labels else np.zeros((work_h, work_w), dtype=bool)
+    fg_bool = ~bg_connected
+
+    # Làm sạch đốm nhiễu nhỏ & lấp lỗ rỗng bên trong chủ thể (phản quang trên móng/nắp)
+    fg_u8 = fg_bool.astype(np.uint8) * 255
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_OPEN, k3)
+    fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_CLOSE, k3)
+
+    # Giữ lại thành phần chính + các mảnh có ý nghĩa (loại nhiễu viền nhỏ)
+    n_fg, fg_labels, fg_stats, _ = cv2.connectedComponentsWithStats(fg_u8, connectivity=8)
+    min_fg_area = max(32, int(work_h * work_w * 0.0005))
+    cleaned_fg = np.zeros((work_h, work_w), dtype=bool)
+    for lbl in range(1, n_fg):
+        if fg_stats[lbl, cv2.CC_STAT_AREA] >= min_fg_area:
+            cleaned_fg |= fg_labels == lbl
+
+    if np.any(cleaned_fg):
+        cleaned_fg = binary_fill_holes(cleaned_fg)
+
+    fg_final_work = cleaned_fg.astype(np.uint8) * 255
+    if scale < 1.0:
+        fg_out = cv2.resize(fg_final_work, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+        skin_out = (
+            cv2.resize(skin_work.astype(np.uint8) * 255, (orig_w, orig_h), interpolation=cv2.INTER_NEAREST) > 127
+        )
+    else:
+        fg_out = fg_final_work
+        skin_out = skin_work
+
+    return fg_out, skin_out
+
+
+def guided_filter_alpha(
+    guide_rgb: np.ndarray,
+    src_alpha_u8: np.ndarray,
+    radius: int = 6,
+    eps: float = 1e-3,
+) -> np.ndarray:
+    """Guided Filter (OpenCV boxFilter) ép biên mask cứu hộ ôm sát vào mép ngón tay thật."""
+    r = max(1, int(radius))
+    ksize = (2 * r + 1, 2 * r + 1)
+
+    guide_i = cv2.cvtColor(guide_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) * (1.0 / 255.0)
+    p = src_alpha_u8.astype(np.float32) * (1.0 / 255.0)
+
+    mean_i = cv2.boxFilter(guide_i, -1, ksize)
+    mean_p = cv2.boxFilter(p, -1, ksize)
+    corr_ip = cv2.boxFilter(guide_i * p, -1, ksize)
+    del p
+
+    cov_ip = corr_ip - mean_i * mean_p
+    del corr_ip
+
+    mean_ii = cv2.boxFilter(guide_i * guide_i, -1, ksize)
+    var_i = mean_ii - mean_i * mean_i
+    del mean_ii
+
+    a = cov_ip / (var_i + float(eps))
+    del cov_ip, var_i
+    b = mean_p - a * mean_i
+    del mean_i, mean_p
+
+    mean_a = cv2.boxFilter(a, -1, ksize)
+    del a
+    mean_b = cv2.boxFilter(b, -1, ksize)
+    del b
+
+    q = mean_a * guide_i + mean_b
+    del mean_a, mean_b, guide_i
+    np.clip(q, 0.0, 1.0, out=q)
+    out = (q * 255.0).astype(np.uint8)
+    del q
+    return out
+
+
+def refine_gray_halo_rim(
+    rgb_np: np.ndarray,
+    alpha_u8: np.ndarray,
+    bg_lab: np.ndarray,
+    cfg: dict[str, Any] | None = None,
+) -> np.ndarray:
+    """Co nhẹ / khử pixel xám bão hòa thấp còn sót trên dải viền ngoài 1px (chống ám viền xám).
+
+    Tuyệt đối không ăn vào lõi chủ thể hay vùng da tay.
+    """
+    cfg = cfg or {}
+    h, w = alpha_u8.shape[:2]
+    if h < 8 or w < 8 or not np.any(alpha_u8 > 5):
+        return alpha_u8
+
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    solid = (alpha_u8 >= 245).astype(np.uint8)
+    core = cv2.erode(solid, k3, iterations=1)
+    rim = (alpha_u8 > 5) & (core == 0)
+    del solid, core
+
+    if not np.any(rim):
+        return alpha_u8
+
+    ys, xs = np.where(rim)
+    y0, y1 = max(0, int(ys.min()) - 2), min(h, int(ys.max()) + 3)
+    x0, x1 = max(0, int(xs.min()) - 2), min(w, int(xs.max()) + 3)
+
+    crop_rgb = rgb_np[y0:y1, x0:x1]
+    crop_rim = rim[y0:y1, x0:x1]
+    del rim
+
+    lab = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    hsv = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2HSV)
+    skin_crop = detect_skin_mask(crop_rgb)
+
+    chroma_dist = np.sqrt(
+        (lab[:, :, 1] - float(bg_lab[1])) ** 2 + (lab[:, :, 2] - float(bg_lab[2])) ** 2
+    )
+    l_dist = np.abs(lab[:, :, 0] - float(bg_lab[0]))
+    sat = hsv[:, :, 1]
+
+    chroma_tol = float(cfg.get("gray_bg_lab_chroma_tol", 7.0)) + 5.0
+    l_tol = float(cfg.get("gray_bg_lab_l_tol", 18.0)) + 8.0
+    max_s = max(24.0, float(cfg.get("gray_bg_max_s", 30.0)))
+
+    is_gray_rim = crop_rim & (sat <= max_s) & (chroma_dist <= chroma_tol) & (l_dist <= l_tol) & (~skin_crop)
+    if not np.any(is_gray_rim):
+        return alpha_u8
+
+    out = alpha_u8.copy()
+    crop_out = out[y0:y1, x0:x1]
+    crop_out[is_gray_rim] = 0
+    return out
+
+
+def _build_ort_session_options(providers: list[str]) -> Any:
+    """Tạo ONNX Runtime SessionOptions tối ưu RAM khi chạy trên CPU.
+
+    Tắt CPU memory arena & memory pattern để OS thu hồi RAM ngay sau mỗi lần suy luận,
+    đồng thời giới hạn số thread để tránh nhân bản buffer khổng lồ trên ảnh lớn.
+    """
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    if "CUDAExecutionProvider" not in providers:
+        opts.enable_cpu_mem_arena = False
+        opts.enable_mem_pattern = False
+        opts.enable_mem_reuse = True
+        opts.intra_op_num_threads = min(4, max(1, (os.cpu_count() or 4) // 2))
+        opts.inter_op_num_threads = 1
+    return opts
+
+
+def smooth_alpha_mask(
+    alpha_u8: np.ndarray,
+    smoothness: float = 1.0,
+    max_dim_cap: int = 2048,
+) -> np.ndarray:
+    """Khử răng cưa & làm mượt đường cong Alpha bằng Bilateral Filter + Supersampling giới hạn RAM."""
+    s = max(0.0, min(2.0, float(smoothness)))
+    if s <= 0.0:
+        return alpha_u8
+
+    # Bước 1: Edge-preserving smoothing giữ góc sắc nét, bo tròn đường cong nắp/đáy hũ
+    sigma_color = max(8.0, 24.0 * s)
+    sigma_space = max(1.0, 2.5 * s)
+    alpha_bi = cv2.bilateralFilter(alpha_u8, d=5, sigmaColor=sigma_color, sigmaSpace=sigma_space)
+
+    # Bước 2: Supersampling 2x nhưng chặn trần tối đa tại max_dim_cap (mặc định 2048px)
+    h, w = alpha_bi.shape[:2]
+    max_dim = max(h, w)
+    if max_dim < 16:
+        return alpha_bi
+
+    cap = max(512, int(max_dim_cap))
+    if max_dim < cap:
+        ss_factor = min(2.0, float(cap) / float(max_dim))
+        up_w = max(w, int(round(w * ss_factor)))
+        up_h = max(h, int(round(h * ss_factor)))
+        alpha_up = cv2.resize(alpha_bi, (up_w, up_h), interpolation=cv2.INTER_CUBIC)
+    else:
+        ss_factor = 1.0
+        alpha_up = alpha_bi
+
+    sigma_blur = max(0.4, 0.95 * s)
+    ksize = max(3, int(round(sigma_blur * 4.0)) | 1)
+    alpha_blur = cv2.GaussianBlur(alpha_up.astype(np.float32), (ksize, ksize), sigmaX=sigma_blur)
+    del alpha_up, alpha_bi
+
+    # Chỉnh tương phản mượt kiểu Levels + S-curve nhẹ in-place trên float32 để tiết kiệm RAM
+    alpha_blur *= 1.0 / 255.0
+    np.clip(alpha_blur, 0.0, 1.0, out=alpha_blur)
+    clip_pad = 0.03 * min(1.0, s)
+    if clip_pad > 0.0:
+        alpha_blur -= clip_pad
+        alpha_blur /= max(0.1, 1.0 - 2.0 * clip_pad)
+        np.clip(alpha_blur, 0.0, 1.0, out=alpha_blur)
+    s_curve = alpha_blur * alpha_blur * (3.0 - 2.0 * alpha_blur)
+    alpha_blur *= 0.70
+    s_curve *= 0.30
+    alpha_blur += s_curve
+    del s_curve
+    alpha_blur *= 255.0
+
+    if ss_factor > 1.0:
+        alpha_down = cv2.resize(alpha_blur, (w, h), interpolation=cv2.INTER_AREA)
+        del alpha_blur
+    else:
+        alpha_down = alpha_blur
+
+    out = np.clip(alpha_down, 0, 255).astype(np.uint8)
+    del alpha_down
+    return out
+
+
+def resize_rgba_premultiplied(rgba_img: Image.Image, target_w: int, target_h: int) -> Image.Image:
+    """Resize ảnh RGBA trên không gian Premultiplied Alpha (float32) bằng LANCZOS.
+
+    Triệt tiêu hoàn toàn viền xám/đen và răng cưa khi thu phóng chủ thể.
+    """
+    rgba = np.array(rgba_img.convert("RGBA"), dtype=np.float32) / 255.0
+    rgb = rgba[:, :, :3]
+    alpha = rgba[:, :, 3]
+
+    if rgba.shape[1] == target_w and rgba.shape[0] == target_h:
+        return rgba_img.convert("RGBA")
+
+    rgb_pm = rgb * alpha[:, :, None]
+
+    resized_channels: list[np.ndarray] = []
+    for ch_idx in range(3):
+        ch_pil = Image.fromarray(rgb_pm[:, :, ch_idx], mode="F")
+        ch_res = ch_pil.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        resized_channels.append(np.array(ch_res, dtype=np.float32))
+
+    a_res = np.array(
+        Image.fromarray(alpha, mode="F").resize((target_w, target_h), Image.Resampling.LANCZOS),
+        dtype=np.float32,
+    )
+    a_res = np.clip(a_res, 0.0, 1.0)
+
+    rgb_pm_out = np.stack(resized_channels, axis=-1)
+    safe_a = np.maximum(a_res[:, :, None], 1e-4)
+    rgb_out = np.where(a_res[:, :, None] > 1e-4, np.clip(rgb_pm_out / safe_a, 0.0, 1.0), 0.0)
+
+    out_rgba = np.empty((target_h, target_w, 4), dtype=np.uint8)
+    out_rgba[:, :, :3] = np.clip(np.round(rgb_out * 255.0), 0, 255).astype(np.uint8)
+    out_rgba[:, :, 3] = np.clip(np.round(a_res * 255.0), 0, 255).astype(np.uint8)
+    return Image.fromarray(out_rgba, mode="RGBA")
+
+
+def apply_interior_unsharp_mask(
+    rgba_img: Image.Image,
+    radius: float = 1.0,
+    percent: int = 65,
+    threshold: int = 3,
+    erode_px: int = 3,
+) -> Image.Image:
+    """Chỉ áp dụng Unsharp Mask vào lõi chủ thể (co mask vào erode_px pixel).
+
+    Giữ chữ in trên bao bì sắc nét nhưng tuyệt đối không làm răng cưa/gắt viền ngoài.
+    """
+    rgba = rgba_img.convert("RGBA")
+    rgb_pil = rgba.convert("RGB")
+    alpha_pil = rgba.getchannel("A")
+    alpha_np = np.array(alpha_pil)
+
+    sharpened_np = np.array(
+        rgb_pil.filter(ImageFilter.UnsharpMask(radius=radius, percent=percent, threshold=threshold)),
+        dtype=np.float32,
+    )
+    orig_np = np.array(rgb_pil, dtype=np.float32)
+
+    ep = max(1, int(erode_px))
+    interior_bin = (alpha_np >= 245).astype(np.uint8)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * ep + 1, 2 * ep + 1))
+    eroded = cv2.erode(interior_bin, kernel, iterations=1).astype(np.float32)
+    blend = cv2.GaussianBlur(eroded, (3, 3), sigmaX=0.8)[:, :, None]
+
+    out_rgb = np.clip(sharpened_np * blend + orig_np * (1.0 - blend), 0, 255).astype(np.uint8)
+    out_rgba = Image.fromarray(out_rgb, mode="RGB").convert("RGBA")
+    out_rgba.putalpha(alpha_pil)
+    return out_rgba
 
 
 @dataclass
@@ -509,9 +1000,10 @@ def decontaminate_edges(rgba_img: Image.Image) -> tuple[Image.Image, str]:
 
 
 class BackgroundRemover:
-    """Wrapper rembg hỗ trợ ưu tiên BiRefNet / bria-rmbg và tự động fallback."""
+    """Wrapper rembg hỗ trợ ưu tiên BiRefNet / bria-rmbg, tự động fallback và bảo vệ bàn tay."""
 
     def __init__(self, cfg: dict[str, Any]) -> None:
+        self.cfg = cfg
         self.primary_model: str = cfg.get("primary_model", "birefnet-general")
         self.fallback_models: list[str] = list(
             cfg.get("fallback_models", ["birefnet-general-lite", "isnet-general-use", "u2net"])
@@ -522,9 +1014,16 @@ class BackgroundRemover:
         self.erode_size: int = int(cfg.get("alpha_matting_erode_size", 8))
         self.edge_decontamination: bool = bool(cfg.get("edge_decontamination", True))
 
+        # Cấu hình bảo vệ bàn tay (Nhánh B)
+        self.human_hand_protection: bool = bool(cfg.get("human_hand_protection", True))
+        self.human_seg_model: str = str(cfg.get("human_seg_model", "u2net_human_seg"))
+        self.branch_b_min_area_ratio: float = float(cfg.get("branch_b_min_area_ratio", 0.12))
+
         self._session: Any = None
         self._active_model: Optional[str] = None
         self._failed_models: set[str] = set()
+        self._human_session: Any = None
+        self._human_model_unavailable: bool = False
 
     def _get_providers(self) -> list[str]:
         try:
@@ -537,6 +1036,13 @@ class BackgroundRemover:
             pass
         return ["CPUExecutionProvider"]
 
+    def release_sessions(self) -> None:
+        """Giải phóng hoàn toàn các ONNX session để trả lại RAM cho hệ điều hành."""
+        self._session = None
+        self._active_model = None
+        self._human_session = None
+        gc.collect()
+
     def _ensure_session(self) -> tuple[Any, str]:
         if self._session is not None and self._active_model is not None:
             return self._session, self._active_model
@@ -547,6 +1053,7 @@ class BackgroundRemover:
             m for m in self.fallback_models if m != self.primary_model
         ]
         providers = self._get_providers()
+        sess_opts = _build_ort_session_options(providers)
         errors: list[str] = []
 
         for model_name in candidates:
@@ -554,7 +1061,7 @@ class BackgroundRemover:
                 continue
             try:
                 logger.info("Đang nạp model tách nền '%s' (providers=%s)...", model_name, providers)
-                session = new_session(model_name, providers=providers)
+                session = new_session(model_name, sess_opts=sess_opts, providers=providers)
                 self._session = session
                 self._active_model = model_name
                 return session, model_name
@@ -568,45 +1075,386 @@ class BackgroundRemover:
             "Không thể nạp bất kỳ model tách nền nào. Chi tiết: " + " | ".join(errors)
         )
 
-    def remove(self, pil_rgb: Image.Image) -> tuple[Image.Image, str, list[str]]:
-        """Tách nền ảnh RGB và trả về (RGBA, tên_model_đã_dùng, danh_sách_ghi_chú)."""
+    def _ensure_human_session(self) -> Any:
+        if self._human_session is not None:
+            return self._human_session
+        if self._human_model_unavailable:
+            return None
+
+        from rembg import new_session
+
+        try:
+            providers = self._get_providers()
+            sess_opts = _build_ort_session_options(providers)
+            logger.info("Đang nạp model bảo vệ bàn tay '%s'...", self.human_seg_model)
+            self._human_session = new_session(
+                self.human_seg_model, sess_opts=sess_opts, providers=providers
+            )
+            return self._human_session
+        except Exception as exc:
+            self._human_model_unavailable = True
+            logger.warning(
+                "Không thể nạp model '%s' (%s). Sẽ dựa vào Flood-fill nền xám + skin tone.",
+                self.human_seg_model,
+                exc,
+            )
+            return None
+
+    @staticmethod
+    def _is_oom_error(exc: Exception) -> bool:
+        msg = f"{type(exc).__name__}: {exc}".lower()
+        return any(
+            tok in msg
+            for tok in ("memoryerror", "bad allocation", "outofmemory", "insufficient memory", "unable to allocate")
+        )
+
+    def _run_product_mask(self, rgb: Image.Image) -> tuple[np.ndarray, str, list[str]]:
         from rembg import remove as rembg_remove
 
         notes: list[str] = []
-        session, model_name = self._ensure_session()
-        if model_name != self.primary_model:
-            notes.append(f"fallback_model:{model_name}")
+        tried_oom: set[str] = set()
 
-        rgb = pil_rgb.convert("RGB")
-        try:
-            out_rgba = rembg_remove(
-                rgb,
-                session=session,
-                alpha_matting=self.alpha_matting,
-                alpha_matting_foreground_threshold=self.fg_threshold,
-                alpha_matting_background_threshold=self.bg_threshold,
-                alpha_matting_erode_size=self.erode_size,
-                post_process_mask=True,
-            )
-        except Exception as exc:
-            if self.alpha_matting:
-                logger.warning("Alpha matting lỗi (%s), thử lại không dùng alpha_matting.", exc)
-                notes.append("alpha_matting_fallback")
+        while True:
+            session, model_name = self._ensure_session()
+            if model_name != self.primary_model:
+                tag = f"oom_fallback:{model_name}" if tried_oom else f"fallback_model:{model_name}"
+                if tag not in notes:
+                    notes.append(tag)
+
+            try:
                 out_rgba = rembg_remove(
                     rgb,
                     session=session,
+                    alpha_matting=self.alpha_matting,
+                    alpha_matting_foreground_threshold=self.fg_threshold,
+                    alpha_matting_background_threshold=self.bg_threshold,
+                    alpha_matting_erode_size=self.erode_size,
+                    post_process_mask=True,
+                )
+                return np.array(out_rgba.convert("RGBA").getchannel("A"), dtype=np.uint8), model_name, notes
+            except Exception as exc:
+                gc.collect()
+                if self.alpha_matting:
+                    logger.warning("Alpha matting lỗi (%s), thử lại không dùng alpha_matting.", exc)
+                    if "alpha_matting_fallback" not in notes:
+                        notes.append("alpha_matting_fallback")
+                    try:
+                        out_rgba = rembg_remove(
+                            rgb,
+                            session=session,
+                            alpha_matting=False,
+                            post_process_mask=True,
+                        )
+                        return np.array(out_rgba.convert("RGBA").getchannel("A"), dtype=np.uint8), model_name, notes
+                    except Exception as exc2:
+                        exc = exc2
+                        gc.collect()
+
+                # Nếu vẫn lỗi tràn RAM -> giải phóng model nặng và thử model nhẹ hơn trong fallback_models
+                if self._is_oom_error(exc) and model_name not in tried_oom:
+                    tried_oom.add(model_name)
+                    self._failed_models.add(model_name)
+                    self._session = None
+                    self._active_model = None
+                    gc.collect()
+                    logger.warning(
+                        "Tràn RAM khi chạy model '%s' (%s). Đang chuyển sang model dự phòng nhẹ hơn...",
+                        model_name,
+                        exc,
+                    )
+                    continue
+                raise
+
+    def remove(self, pil_rgb: Image.Image) -> tuple[Image.Image, str, list[str]]:
+        """Tách nền ảnh RGB (Nhánh A - nền tối/phức tạp)."""
+        rgb = pil_rgb.convert("RGB")
+        alpha_np, model_name, notes = self._run_product_mask(rgb)
+        out_rgba = rgb.convert("RGBA")
+        out_rgba.putalpha(Image.fromarray(alpha_np, mode="L"))
+        if self.edge_decontamination:
+            out_rgba, dec_method = decontaminate_edges(out_rgba)
+            notes.append(f"decontam:{dec_method}")
+        return out_rgba, model_name, notes
+
+    def remove_with_branch(
+        self,
+        pil_rgb: Image.Image,
+        branch: str,
+        qualifying_corners: list[int],
+        bg_lab: np.ndarray,
+    ) -> tuple[Image.Image, str, list[str], list[str]]:
+        """Tách nền phân 3 nhánh với cơ chế Conditional Hand Rescue (chống phình viền xám):
+
+        - `true_dark_bg` (khi không bật Keep Dark BG): chạy model sản phẩm hiện tại.
+        - `light_gray_studio` (+ human_hand_protection):
+          1. Chạy model chính (`alpha_product`) và đo độ phủ trên vùng da tay (`detect_skin_mask()`).
+          2. Nếu `alpha_product` đã phủ >= 75% vùng da tay -> DÙNG THẲNG `alpha_product`,
+             KHÔNG gộp thêm `u2net_human_seg` hay `flood-fill` để giữ biên ngón tay sắc nét tối đa.
+          3. Chỉ khi phủ < 75% -> kích hoạt cứu hộ với mask đã co (`cv2.erode` 2px),
+             KHÔNG dilate `skin_protected` ra ngoài, lọc Guided Filter + khử viền xám 1px.
+        - `other_complex` (+ human_hand_protection):
+          LUÔN tách nền sang #FFFFFF; chỉ chạy gộp `u2net_human_seg` (đã erode 2px)
+          khi vùng da >= 5% diện tích ảnh VÀ model chính phủ < 75% vùng da.
+        """
+        from rembg import remove as rembg_remove
+        from scipy.ndimage import binary_fill_holes
+
+        if branch == "true_dark_bg" or not self.human_hand_protection:
+            out_rgba, model_name, notes = self.remove(pil_rgb)
+            notes.insert(0, f"branch:{branch}")
+            return out_rgba, model_name, notes, []
+
+        skin_cov_thresh = float(self.cfg.get("hand_rescue_skin_coverage_threshold", 0.75))
+        rescue_erode_px = max(1, int(self.cfg.get("hand_rescue_erode_px", 2)))
+        gf_radius = max(2, int(self.cfg.get("hand_rescue_guided_filter_radius", 6)))
+        erode_kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (2 * rescue_erode_px + 1, 2 * rescue_erode_px + 1)
+        )
+
+        def _run_human_eroded(rgb_in: Image.Image, target_w: int, target_h: int) -> tuple[Optional[np.ndarray], str]:
+            human_session = self._ensure_human_session()
+            if human_session is None:
+                return None, "human_seg_unavailable"
+            human_rgba = None
+            human_rgb = rgb_in
+            alpha_human = None
+            try:
+                max_human_dim = 1024
+                if max(target_w, target_h) > max_human_dim:
+                    hs = max_human_dim / float(max(target_w, target_h))
+                    human_rgb = rgb_in.resize(
+                        (max(16, int(round(target_w * hs))), max(16, int(round(target_h * hs)))),
+                        Image.Resampling.LANCZOS,
+                    )
+                human_rgba = rembg_remove(
+                    human_rgb,
+                    session=human_session,
                     alpha_matting=False,
                     post_process_mask=True,
                 )
-            else:
-                raise
+                alpha_human = np.array(human_rgba.convert("RGBA").getchannel("A"), dtype=np.uint8)
+                if alpha_human.shape != (target_h, target_w):
+                    alpha_human = cv2.resize(
+                        alpha_human, (target_w, target_h), interpolation=cv2.INTER_LINEAR
+                    )
+                # Co nhẹ 2px trước khi gộp để KHÔNG bao giờ phình ra nền xám
+                alpha_human = cv2.erode(alpha_human, erode_kernel, iterations=1)
+                return alpha_human, f"union_with:{self.human_seg_model}_erode{rescue_erode_px}"
+            except Exception as exc:
+                logger.warning("Chạy %s lỗi (%s).", self.human_seg_model, exc)
+                return None, "human_seg_failed"
+            finally:
+                if human_rgb is not rgb_in:
+                    del human_rgb
+                del human_rgba
+                gc.collect()
 
-        out_rgba = out_rgba.convert("RGBA")
+        rgb = pil_rgb.convert("RGB")
+        rgb_np = np.array(rgb)
+        h, w = rgb_np.shape[:2]
+
+        # 1. Chạy model chính trước tiên
+        alpha_product, model_name, prod_notes = self._run_product_mask(rgb)
+        gc.collect()
+
+        # Đo độ phủ của alpha_product lên vùng da tay
+        skin_mask = detect_skin_mask(rgb_np)
+        skin_pixels = int(np.sum(skin_mask))
+        skin_ratio = skin_pixels / float(max(1, h * w))
+        skin_coverage = (
+            float(np.mean(alpha_product[skin_mask] >= 128)) if skin_pixels > 0 else 1.0
+        )
+
+        # --- NHÁNH 3: other_complex ---
+        if branch == "other_complex":
+            other_skin_min = float(self.cfg.get("other_complex_skin_min_ratio", 0.05))
+            notes_c: list[str] = list(prod_notes)
+
+            if skin_ratio < other_skin_min or skin_coverage >= skin_cov_thresh:
+                notes_c.insert(
+                    0,
+                    f"branch:C_other_complex (skin={skin_ratio * 100:.1f}%,cov={skin_coverage * 100:.1f}%)",
+                )
+                if skin_ratio >= other_skin_min:
+                    notes_c.append(f"hand_ok_skip_rescue (skin_cov={skin_coverage * 100:.1f}%)")
+                del skin_mask, rgb_np
+                out_rgba = rgb.convert("RGBA")
+                out_rgba.putalpha(Image.fromarray(alpha_product, mode="L"))
+                del alpha_product
+                if self.edge_decontamination:
+                    out_rgba, dec_method = decontaminate_edges(out_rgba)
+                    notes_c.append(f"decontam:{dec_method}")
+                return out_rgba, model_name, notes_c, []
+
+            notes_c.insert(
+                0,
+                f"branch:C_other_complex_skin_rescue (skin={skin_ratio * 100:.1f}%,cov={skin_coverage * 100:.1f}%)",
+            )
+            alpha_human, h_note = _run_human_eroded(rgb, w, h)
+            notes_c.append(h_note)
+            label_used = model_name
+            if alpha_human is not None:
+                alpha_guided = guided_filter_alpha(rgb_np, alpha_human, radius=gf_radius, eps=1e-3)
+                del alpha_human
+                alpha_union = np.maximum(alpha_product, alpha_guided)
+                del alpha_guided
+                label_used = f"{model_name}+{self.human_seg_model}"
+            else:
+                alpha_union = alpha_product
+            del skin_mask, rgb_np, alpha_product
+
+            filled = binary_fill_holes(alpha_union >= 128)
+            holes = filled & (alpha_union < 128)
+            if np.any(holes):
+                alpha_union = np.where(holes, 255, alpha_union).astype(np.uint8)
+            del filled, holes
+
+            out_rgba = rgb.convert("RGBA")
+            out_rgba.putalpha(Image.fromarray(alpha_union, mode="L"))
+            del alpha_union
+            gc.collect()
+            if self.edge_decontamination:
+                out_rgba, dec_method = decontaminate_edges(out_rgba)
+                notes_c.append(f"decontam:{dec_method}")
+            return out_rgba, label_used, notes_c, []
+
+        # --- NHÁNH 2: light_gray_studio ---
+        notes: list[str] = ["branch:B_light_gray_studio"]
+        warnings: list[str] = []
+        notes.extend(prod_notes)
+
+        # Conditional Rescue: nếu model chính đã giữ >= 75% da tay -> DÙNG THẲNG alpha_product!
+        if skin_pixels == 0 or skin_coverage >= skin_cov_thresh:
+            notes.append(f"hand_ok_skip_rescue (skin_cov={skin_coverage * 100:.1f}%)")
+            alpha_final = refine_gray_halo_rim(rgb_np, alpha_product, bg_lab, self.cfg)
+            if alpha_final is not alpha_product:
+                notes.append("gray_halo_rim_refined")
+            del skin_mask, rgb_np, alpha_product
+
+            out_rgba = rgb.convert("RGBA")
+            out_rgba.putalpha(Image.fromarray(alpha_final, mode="L"))
+            del alpha_final
+            gc.collect()
+            if self.edge_decontamination:
+                out_rgba, dec_method = decontaminate_edges(out_rgba)
+                notes.append(f"decontam:{dec_method}")
+            return out_rgba, model_name, notes, warnings
+
+        # Kích hoạt cứu hộ (alpha_product phủ < 75% da tay -> nghi xóa mất tay như ca móng trắng)
+        notes.append(f"hand_rescue_triggered (skin_cov={skin_coverage * 100:.1f}%)")
+
+        # 2. Chạy u2net_human_seg & co nhẹ 2px trước khi gộp
+        alpha_human, h_note = _run_human_eroded(rgb, w, h)
+        notes.append(h_note)
+
+        rescue_mask = np.zeros((h, w), dtype=np.uint8)
+        if alpha_human is not None:
+            rescue_mask = np.maximum(rescue_mask, alpha_human)
+            del alpha_human
+
+        # 3. Flood-fill nền xám sáng & co nhẹ 2px (KHÔNG dilate skin_protected ra ngoài nền)
+        flood_fg_u8, _ = compute_gray_floodfill_fg_mask(
+            rgb_np=rgb_np,
+            qualifying_corners=qualifying_corners,
+            bg_lab=bg_lab,
+            cfg=self.cfg,
+        )
+        flood_eroded = cv2.erode(flood_fg_u8, erode_kernel, iterations=1)
+        del flood_fg_u8
+        flood_bool = flood_eroded >= 128
+
+        # Chỉ dùng skin_protected (không dilate) để bảo vệ bên trong biên đã erode
+        skin_protected = (flood_bool & skin_mask).astype(np.uint8) * 255
+        if np.any(skin_protected > 0):
+            rescue_mask = np.maximum(rescue_mask, skin_protected)
+            notes.append("skin_tone_protected_no_dilate")
+        del skin_protected
+
+        # Bổ sung thành phần lớn chứa da từ flood-fill đã erode
+        n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(
+            flood_bool.astype(np.uint8), connectivity=8
+        )
+        min_comp_area = int(h * w * 0.015)
+        extra_hand_mask = np.zeros((h, w), dtype=bool)
+        for lbl in range(1, n_cc):
+            if cc_stats[lbl, cv2.CC_STAT_AREA] >= min_comp_area:
+                comp = cc_labels == lbl
+                if float(np.mean(skin_mask[comp])) >= 0.08:
+                    extra_hand_mask |= comp
+        if np.any(extra_hand_mask):
+            rescue_mask = np.maximum(rescue_mask, extra_hand_mask.astype(np.uint8) * 255)
+            notes.append("floodfill_hand_union_eroded")
+        del cc_labels, cc_stats, extra_hand_mask, skin_mask, flood_bool
+
+        # Lọc Guided Filter chỉ trên mask cứu hộ để ép biên ôm sát mép ngón tay thật
+        if np.any(rescue_mask > 0):
+            rescue_guided = guided_filter_alpha(rgb_np, rescue_mask, radius=gf_radius, eps=1e-3)
+            del rescue_mask
+            alpha_union = np.maximum(alpha_product, rescue_guided)
+            del rescue_guided
+            notes.append(f"guided_filter:r{gf_radius}")
+        else:
+            del rescue_mask
+            alpha_union = alpha_product.copy()
+
+        # Lấp lỗ rỗng bên trong khối chủ thể đã hợp nhất
+        filled = binary_fill_holes(alpha_union >= 128)
+        holes = filled & (alpha_union < 128)
+        if np.any(holes):
+            alpha_union = np.where(holes, 255, alpha_union).astype(np.uint8)
+        del filled, holes
+
+        # 4. Sanity Check: phát hiện xóa nhầm bàn tay (diện tích < 12% hoặc vỡ mảnh rời rạc)
+        fg_bin = alpha_union >= 128
+        area_ratio = float(np.mean(fg_bin))
+        n_fg, _, fg_stats, _ = cv2.connectedComponentsWithStats(fg_bin.astype(np.uint8), connectivity=8)
+        del fg_bin
+        sig_threshold = max(64, int(h * w * 0.002))
+        sig_areas = [
+            int(fg_stats[i, cv2.CC_STAT_AREA])
+            for i in range(1, n_fg)
+            if fg_stats[i, cv2.CC_STAT_AREA] >= sig_threshold
+        ]
+        del fg_stats
+        total_fg_area = sum(sig_areas) or 1
+        largest_ratio = (max(sig_areas) / float(total_fg_area)) if sig_areas else 0.0
+
+        is_fragmented = (len(sig_areas) >= 4 and largest_ratio < 0.65) or (
+            len(sig_areas) >= 2 and largest_ratio < 0.50 and area_ratio < 0.16
+        )
+        if area_ratio < self.branch_b_min_area_ratio or is_fragmented:
+            flood_guided = guided_filter_alpha(rgb_np, flood_eroded, radius=gf_radius, eps=1e-3)
+            alpha_final = np.maximum(flood_guided, alpha_product)
+            del flood_guided
+            label_used = f"{model_name}+gray_floodfill_fallback"
+            reason = f"area={area_ratio * 100:.1f}%"
+            if is_fragmented:
+                reason += f",fragments={len(sig_areas)}"
+            warnings.append(f"branch_b_sanity_fallback_floodfill ({reason})")
+            notes.append("fallback:gray_floodfill")
+        else:
+            alpha_final = alpha_union
+            label_used = (
+                f"{model_name}+{self.human_seg_model}"
+                if h_note.startswith("union_with:")
+                else f"{model_name}+floodfill_skin"
+            )
+        del flood_eroded, alpha_product
+
+        # Khử viền xám bão hòa thấp còn sót trên dải biên ngoài 1px
+        alpha_final = refine_gray_halo_rim(rgb_np, alpha_final, bg_lab, self.cfg)
+        notes.append("gray_halo_rim_refined")
+        del rgb_np, alpha_union
+
+        out_rgba = rgb.convert("RGBA")
+        out_rgba.putalpha(Image.fromarray(alpha_final, mode="L"))
+        del alpha_final
+        gc.collect()
         if self.edge_decontamination:
             out_rgba, dec_method = decontaminate_edges(out_rgba)
             notes.append(f"decontam:{dec_method}")
 
-        return out_rgba, model_name, notes
+        return out_rgba, label_used, notes, warnings
 
 
 class Upscaler:
@@ -683,7 +1531,10 @@ class Upscaler:
                 if "CUDAExecutionProvider" in available
                 else ["CPUExecutionProvider"]
             )
-            self._ort_session = ort.InferenceSession(str(model_path), providers=providers)
+            sess_opts = _build_ort_session_options(providers)
+            self._ort_session = ort.InferenceSession(
+                str(model_path), sess_options=sess_opts, providers=providers
+            )
             logger.info("Đã nạp Real-ESRGAN ONNX (%s) trên %s.", model_path.name, providers)
             return self._ort_session
         except Exception as exc:
@@ -755,14 +1606,14 @@ class Upscaler:
         target_h: int,
         scale_ratio: float,
     ) -> tuple[Image.Image, str, list[str]]:
-        """Phóng to bằng Real-ESRGAN nếu cần, hoặc thu nhỏ bằng LANCZOS."""
+        """Phóng to bằng Real-ESRGAN nếu cần, hoặc resize chuẩn Premultiplied Alpha LANCZOS."""
         notes: list[str] = []
         if scale_ratio <= self.min_trigger_ratio:
-            resized = subject_rgba.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            resized = resize_rgba_premultiplied(subject_rgba, target_w, target_h)
             return resized, "No", notes
 
         if not self.enabled or self.backend == "lanczos":
-            resized = subject_rgba.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            resized = resize_rgba_premultiplied(subject_rgba, target_w, target_h)
             return resized, "Yes (Lanczos)", notes
 
         rgb = subject_rgba.convert("RGB")
@@ -779,16 +1630,93 @@ class Upscaler:
             else:
                 raise ValueError(f"upscale_backend không hỗ trợ: {self.backend}")
 
-            rgb_final = up_rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
-            alpha_final = alpha.resize((target_w, target_h), Image.Resampling.LANCZOS)
-            rgba_final = rgb_final.convert("RGBA")
-            rgba_final.putalpha(alpha_final)
+            # Ghép alpha phóng tương ứng rồi thu nhỏ lại trên không gian Premultiplied Alpha
+            alpha_up = alpha.resize(up_rgb.size, Image.Resampling.BICUBIC)
+            rgba_up = up_rgb.convert("RGBA")
+            rgba_up.putalpha(alpha_up)
+            rgba_final = resize_rgba_premultiplied(rgba_up, target_w, target_h)
             return rgba_final, method_label, notes
         except Exception as exc:
             logger.warning("AI Upscale thất bại (%s). Fallback sang LANCZOS.", exc)
             notes.append("upscale_fallback_lanczos")
-            resized = subject_rgba.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            resized = resize_rgba_premultiplied(subject_rgba, target_w, target_h)
             return resized, "Yes (Lanczos fallback)", notes
+
+
+def format_dark_bg_square(
+    rgb_img: Image.Image,
+    target_size: int,
+    upscaler: Upscaler,
+    up_cfg: dict[str, Any],
+) -> tuple[Image.Image, str, float, str, list[str]]:
+    """Chuẩn hóa ảnh nền tối (Nhánh A) về vuông 1:1 sRGB KHÔNG chạy tách nền AI.
+
+    Giữ nguyên nền đen gốc và bóng phản chiếu gốc. Nếu ảnh chưa vuông, pad
+    đối xứng bằng màu viền kéo dài kèm làm mịn nhẹ chỉ trên phần viền pad để
+    nền chuyển tiếp liền mạch mà không cắt vào sản phẩm.
+    """
+    notes: list[str] = []
+    rgb = rgb_img.convert("RGB")
+    orig_w, orig_h = rgb.size
+    side = max(orig_w, orig_h)
+
+    if orig_w == orig_h:
+        square_rgb = rgb
+        placement_mode = "keep_dark_bg (1:1)"
+    else:
+        pad_l = (side - orig_w) // 2
+        pad_r = side - orig_w - pad_l
+        pad_t = (side - orig_h) // 2
+        pad_b = side - orig_h - pad_t
+        arr = np.array(rgb)
+        padded = cv2.copyMakeBorder(
+            arr,
+            top=pad_t,
+            bottom=pad_b,
+            left=pad_l,
+            right=pad_r,
+            borderType=cv2.BORDER_REPLICATE,
+        )
+        # Làm mịn nhẹ CHỈ trên phần dải viền vừa pad để nối gradient tối liền mạch
+        blurred = cv2.GaussianBlur(padded, (21, 21), sigmaX=6.0)
+        mask_orig = np.zeros((side, side), dtype=np.uint8)
+        mask_orig[pad_t : pad_t + orig_h, pad_l : pad_l + orig_w] = 1
+        padded[mask_orig == 0] = blurred[mask_orig == 0]
+        square_rgb = Image.fromarray(padded, mode="RGB")
+        placement_mode = "keep_dark_bg (padded 1:1)"
+
+    scale = target_size / float(max(1, side))
+    if scale > upscaler.min_trigger_ratio:
+        if upscaler.enabled and upscaler.backend != "lanczos":
+            rgba_in = square_rgb.convert("RGBA")
+            resized_rgba, upscaled_label, up_notes = upscaler.resize_subject(
+                subject_rgba=rgba_in,
+                target_w=target_size,
+                target_h=target_size,
+                scale_ratio=scale,
+            )
+            notes.extend(up_notes)
+            out_rgb = resized_rgba.convert("RGB")
+        else:
+            out_rgb = square_rgb.resize((target_size, target_size), Image.Resampling.LANCZOS)
+            upscaled_label = "Yes (Lanczos)"
+    else:
+        if square_rgb.size != (target_size, target_size):
+            out_rgb = square_rgb.resize((target_size, target_size), Image.Resampling.LANCZOS)
+        else:
+            out_rgb = square_rgb
+        upscaled_label = "No"
+
+    # Làm nét nhẹ giữ chữ in sắc nét trên bao bì hũ
+    if bool(up_cfg.get("unsharp_mask_enabled", True)):
+        radius = float(up_cfg.get("unsharp_radius", 1.0))
+        percent = int(up_cfg.get("unsharp_percent", 65))
+        threshold = int(up_cfg.get("unsharp_threshold", 3))
+        out_rgb = out_rgb.filter(
+            ImageFilter.UnsharpMask(radius=radius, percent=percent, threshold=threshold)
+        )
+
+    return out_rgb, placement_mode, scale, upscaled_label, notes
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -904,10 +1832,27 @@ class ImagePipeline:
         pil_img, (orig_w, orig_h) = load_image_srgb(source_path)
         orig_size_str = f"{orig_w}x{orig_h}"
 
+        # Pre-downscale ảnh quá lớn (> max_processing_dim, mặc định 1800px) trước khi phân loại nền,
+        # tách nền & Alpha Matting để giảm >60% RAM trong khi vẫn sắc nét hơn output 1080-1440px.
+        work_w, work_h = orig_w, orig_h
+        max_proc_dim = int(
+            self.bg_cfg.get(
+                "max_processing_dim",
+                self.bg_cfg.get("max_working_dimension", 1800),
+            )
+        )
+        if max_proc_dim > 0 and max(orig_w, orig_h) > max_proc_dim:
+            scale_down = max_proc_dim / float(max(orig_w, orig_h))
+            work_w = max(1, int(round(orig_w * scale_down)))
+            work_h = max(1, int(round(orig_h * scale_down)))
+            pil_img = pil_img.resize((work_w, work_h), Image.Resampling.LANCZOS)
+            notes.append(f"pre_downscale:{work_w}x{work_h}")
+
         # Nếu ảnh gốc đã có alpha thực sự (PNG tách nền sẵn)
         if pil_img.mode == "RGBA":
             alpha_arr = np.array(pil_img.getchannel("A"))
             has_real_transparency = bool(np.mean(alpha_arr < 245) > 0.02)
+            del alpha_arr
         else:
             has_real_transparency = False
 
@@ -933,16 +1878,57 @@ class ImagePipeline:
             subject_rgba_full.putalpha(Image.fromarray(alpha_mask, mode="L"))
             bg_removed_label = "No (Pure White)"
         else:
-            subject_rgba_full, model_used, bg_notes = self.bg_remover.remove(rgb_img)
+            branch, qualifying_corners, bg_lab = classify_background_branch(rgb_np, self.bg_cfg)
+            keep_dark_bg = bool(self.bg_cfg.get("keep_dark_background", True))
+
+            if branch == "true_dark_bg" and keep_dark_bg:
+                canvas_rgb, place_mode, scale_val, upscaled_label, dark_notes = format_dark_bg_square(
+                    rgb_img=rgb_img,
+                    target_size=int(self.place_cfg.get("canvas_size", 1080)),
+                    upscaler=self.upscaler,
+                    up_cfg=self.up_cfg,
+                )
+                web_path, social_path, web_kb, social_kb, export_notes = export_dual_outputs(
+                    canvas_rgb=canvas_rgb,
+                    product_dir=product_dir,
+                    output_basename=basename,
+                    export_cfg=self.export_cfg,
+                )
+                notes.append("branch:A_keep_dark_bg")
+                notes.extend(dark_notes)
+                notes.extend(export_notes)
+                return ProcessResult(
+                    status="Success",
+                    output_basename=basename,
+                    original_size=orig_size_str,
+                    bg_removed="Kept Dark BG (Format Only)",
+                    placement_mode=place_mode,
+                    upscaled=upscaled_label,
+                    upscale_factor=round(scale_val, 3),
+                    web_path=web_path,
+                    social_path=social_path,
+                    web_size_kb=web_kb,
+                    social_size_kb=social_kb,
+                    warnings=warnings,
+                    notes=notes,
+                )
+
+            subject_rgba_full, model_used, bg_notes, bg_warnings = self.bg_remover.remove_with_branch(
+                pil_rgb=rgb_img,
+                branch=branch,
+                qualifying_corners=qualifying_corners,
+                bg_lab=bg_lab,
+            )
             bg_removed_label = f"Yes ({model_used})"
             notes.extend(bg_notes)
+            warnings.extend(bg_warnings)
 
         # --- BƯỚC 2: PHÂN TÍCH BOUNDING BOX & SMART PLACEMENT ---
         alpha_np = np.array(subject_rgba_full.getchannel("A"))
         analysis = analyze_subject_bounds(
             alpha_np=alpha_np,
-            orig_w=orig_w,
-            orig_h=orig_h,
+            orig_w=work_w,
+            orig_h=work_h,
             alpha_threshold_bbox=int(self.bg_cfg.get("alpha_threshold_bbox", 12)),
             edge_touch_margin_ratio=float(self.place_cfg.get("edge_touch_margin_ratio", 0.008)),
             edge_touch_min_span_ratio=float(self.place_cfg.get("edge_touch_min_span_ratio", 0.03)),
@@ -951,9 +1937,9 @@ class ImagePipeline:
         if analysis is None:
             warnings.append("empty_subject_mask_fallback_original")
             analysis = SubjectAnalysis(
-                orig_w=orig_w,
-                orig_h=orig_h,
-                bbox=(0, 0, orig_w, orig_h),
+                orig_w=work_w,
+                orig_h=work_h,
+                bbox=(0, 0, work_w, work_h),
                 touch_left=False,
                 touch_right=False,
                 touch_top=False,
@@ -988,7 +1974,19 @@ class ImagePipeline:
         # Cắt sát chủ thể theo bbox
         cropped_rgba = subject_rgba_full.crop(plan.crop_bbox)
 
-        # --- BƯỚC 3: RESIZE / AI UPSCALE & UNSHARP MASK ---
+        # Khử răng cưa & làm mượt đường cong Alpha (Bilateral + Supersampling giới hạn trần 2048px)
+        edge_smoothness = float(self.bg_cfg.get("edge_smoothness", 1.0))
+        alpha_ss_cap = int(self.bg_cfg.get("alpha_supersample_max_dim", 2048))
+        if edge_smoothness > 0.0 and bg_removed_label != "No (Pure White)":
+            alpha_raw = np.array(cropped_rgba.getchannel("A"), dtype=np.uint8)
+            alpha_smooth = smooth_alpha_mask(
+                alpha_raw, smoothness=edge_smoothness, max_dim_cap=alpha_ss_cap
+            )
+            cropped_rgba = cropped_rgba.copy()
+            cropped_rgba.putalpha(Image.fromarray(alpha_smooth, mode="L"))
+            del alpha_raw, alpha_smooth
+
+        # --- BƯỚC 3: RESIZE / AI UPSCALE (PREMULTIPLIED ALPHA) & INTERIOR UNSHARP MASK ---
         resized_rgba, upscaled_label, up_notes = self.upscaler.resize_subject(
             subject_rgba=cropped_rgba,
             target_w=plan.new_w,
@@ -1021,17 +2019,19 @@ class ImagePipeline:
             composite_subject = resized_rgba
             shadow_source_rgba = resized_rgba
 
-        # Unsharp Mask nhẹ chỉ trên RGB của chủ thể để giữ nền trắng tinh #FFFFFF
+        # Cô lập Unsharp Mask vào lõi chủ thể (co mask vào 2–3px) để KHÔNG làm răng cưa viền ngoài
         if bool(self.up_cfg.get("unsharp_mask_enabled", True)):
             radius = float(self.up_cfg.get("unsharp_radius", 1.0))
             percent = int(self.up_cfg.get("unsharp_percent", 65))
             threshold = int(self.up_cfg.get("unsharp_threshold", 3))
-            alpha_keep = composite_subject.getchannel("A")
-            sharpened_rgb = composite_subject.convert("RGB").filter(
-                ImageFilter.UnsharpMask(radius=radius, percent=percent, threshold=threshold)
+            erode_px = int(self.bg_cfg.get("unsharp_edge_erode_px", 3))
+            composite_subject = apply_interior_unsharp_mask(
+                composite_subject,
+                radius=radius,
+                percent=percent,
+                threshold=threshold,
+                erode_px=erode_px,
             )
-            composite_subject = sharpened_rgb.convert("RGBA")
-            composite_subject.putalpha(alpha_keep)
 
         # Ghép lên canvas vuông #FFFFFF
         bg_rgb = tuple(int(c) for c in self.place_cfg.get("background_color", [255, 255, 255])[:3])
@@ -1060,6 +2060,21 @@ class ImagePipeline:
             export_cfg=self.export_cfg,
         )
         notes.extend(export_notes)
+
+        # Giải phóng sớm các mảng numpy/ảnh lớn trước khi trả về kết quả
+        del (
+            pil_img,
+            rgb_img,
+            rgb_np,
+            alpha_np,
+            subject_rgba_full,
+            cropped_rgba,
+            resized_rgba,
+            composite_subject,
+            shadow_source_rgba,
+            canvas,
+            canvas_rgb,
+        )
 
         return ProcessResult(
             status="Success",

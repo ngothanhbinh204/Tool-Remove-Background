@@ -134,6 +134,27 @@ def _sanitize_path_segment(name: str) -> str:
     return cleaned.rstrip(" .") or "unnamed"
 
 
+def image_priority_sort_key(filename: str) -> tuple[int, int, str]:
+    """Khóa sắp xếp ưu tiên trong từng thư mục `_raw_original`:
+
+    0: chứa "hero" (ưu tiên cao nhất, vd: `*-01-hero*`)
+    1: chứa "spec"
+    2: chứa "application"
+    3: các ảnh còn lại (swatch / jar / packshot)
+    """
+    lower = filename.lower()
+    if "hero" in lower:
+        bucket = 0
+    elif "spec" in lower:
+        bucket = 1
+    elif "application" in lower:
+        bucket = 2
+    else:
+        bucket = 3
+    copy_penalty = 1 if _COPY_SUFFIX_RE.search(Path(filename).stem.strip()) else 0
+    return (bucket, copy_penalty, lower)
+
+
 def deduplicate_folder_images(
     entries: list[dict[str, Any]],
     product_folder: str,
@@ -185,6 +206,9 @@ def deduplicate_folder_images(
             )
         )
 
+    # Sau khi khử trùng lặp (ưu tiên tên sạch trước), sắp xếp lại theo thứ tự nghiệp vụ:
+    # hero -> spec -> application -> các ảnh hũ/khác
+    items.sort(key=lambda it: image_priority_sort_key(it.original_filename))
     return items
 
 
@@ -217,6 +241,7 @@ class LocalScanner:
         local_root: str | Path,
         dry_run: bool = False,
         dry_run_limit: int = 1,
+        hero_only: bool = False,
     ) -> list[ProductBatch]:
         root = Path(local_root).expanduser().resolve()
         if not root.exists():
@@ -275,6 +300,8 @@ class LocalScanner:
                     continue
                 if not is_supported_image(child.name, self.allowed_extensions):
                     skipped_non_images.append(child.name)
+                    continue
+                if hero_only and "hero" not in child.name.lower():
                     continue
                 entries.append({"path": child, "name": child.name, "md5": None})
 
@@ -578,6 +605,7 @@ class GoogleDriveHandler:
         local_workspace: str | Path,
         dry_run: bool = False,
         dry_run_limit: int = 1,
+        hero_only: bool = False,
         progress_cb: Optional[Callable[[str], None]] = None,
     ) -> list[ProductBatch]:
         """Quét và đồng bộ các thư mục `_raw_original` từ Google Drive về máy.
@@ -634,6 +662,8 @@ class GoogleDriveHandler:
                 filename = _sanitize_path_segment(str(child.get("name", "")))
                 if not is_supported_image(filename, self.allowed_extensions):
                     skipped_non_images.append(filename)
+                    continue
+                if hero_only and "hero" not in filename.lower():
                     continue
 
                 dest_file = raw_dir / filename

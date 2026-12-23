@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+import gc
 import logging
 import sys
 from dataclasses import dataclass, field
@@ -21,7 +22,13 @@ from typing import Any, Callable, Optional
 import yaml
 from tqdm import tqdm
 
-from drive_handler import GoogleDriveHandler, ImageItem, LocalScanner, ProductBatch
+from drive_handler import (
+    GoogleDriveHandler,
+    ImageItem,
+    LocalScanner,
+    ProductBatch,
+    image_priority_sort_key,
+)
 from image_processor import ImagePipeline
 
 logger = logging.getLogger(__name__)
@@ -110,6 +117,7 @@ class BatchProcessor:
         allow_direct_fallback = bool(self.input_cfg.get("allow_direct_folder_fallback", True))
         dry_run = bool(self.exec_cfg.get("dry_run", False))
         dry_run_limit = int(self.exec_cfg.get("dry_run_folder_limit", 1))
+        hero_only = bool(self.exec_cfg.get("hero_only", False))
 
         if mode == "local":
             local_root = self.input_cfg.get("local_root", "")
@@ -125,6 +133,7 @@ class BatchProcessor:
                 local_root=local_root,
                 dry_run=dry_run,
                 dry_run_limit=dry_run_limit,
+                hero_only=hero_only,
             )
 
         if mode == "drive":
@@ -148,6 +157,7 @@ class BatchProcessor:
                 local_workspace=download_dir,
                 dry_run=dry_run,
                 dry_run_limit=dry_run_limit,
+                hero_only=hero_only,
                 progress_cb=status_cb,
             )
 
@@ -182,11 +192,18 @@ class BatchProcessor:
         report_path = Path(str(self.exec_cfg.get("report_path", "processing_report.csv")))
         _ensure_report_header(report_path)
 
+        hero_only = bool(self.exec_cfg.get("hero_only", False))
         all_items: list[tuple[ProductBatch, ImageItem]] = []
         skipped_non_images_total = 0
         for batch in batches:
             skipped_non_images_total += len(batch.skipped_non_images)
-            for item in batch.items:
+            sorted_items = sorted(
+                batch.items,
+                key=lambda it: image_priority_sort_key(it.original_filename),
+            )
+            for item in sorted_items:
+                if hero_only and "hero" not in item.original_filename.lower():
+                    continue
                 all_items.append((batch, item))
 
         summary = BatchSummary(
@@ -273,6 +290,7 @@ class BatchProcessor:
                     continue
 
             # 3. Thực thi Image Pipeline
+            res = None
             try:
                 res = self.pipeline.process_image(
                     source_path=item.source_path,
@@ -332,11 +350,19 @@ class BatchProcessor:
                     "notes": str(exc),
                 }
                 summary.errors += 1
+            finally:
+                # Giải phóng bộ nhớ RAM ngay sau mỗi ảnh khi chạy hàng loạt 80+ folder
+                del res
+                gc.collect()
 
             _append_report_row(report_path, row)
             summary.rows.append(row)
             if progress_cb:
                 progress_cb(idx, len(all_items), label)
+
+        # Giải phóng toàn bộ ONNX session khỏi RAM sau khi kết thúc batch (đặc biệt quan trọng trên Streamlit)
+        self.pipeline.bg_remover.release_sessions()
+        gc.collect()
 
         # Tùy chọn upload ngược lên Google Drive nếu bật drive.upload_outputs = true
         if (
@@ -395,6 +421,14 @@ def apply_cli_overrides(config: dict[str, Any], args: argparse.Namespace) -> dic
         cfg["execution"]["resume"] = False
     if args.model:
         cfg["background_removal"]["primary_model"] = args.model
+    if args.no_hand_protection:
+        cfg["background_removal"]["human_hand_protection"] = False
+    if args.remove_dark_bg:
+        cfg["background_removal"]["keep_dark_background"] = False
+    if args.hero_only:
+        cfg["execution"]["hero_only"] = True
+    if args.edge_smoothness is not None:
+        cfg["background_removal"]["edge_smoothness"] = max(0.0, min(2.0, float(args.edge_smoothness)))
     if args.report:
         cfg["execution"]["report_path"] = args.report
 
@@ -450,6 +484,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model",
         help="Ghi đè model tách nền chính (vd: birefnet-general, birefnet-general-lite, isnet-general-use).",
+    )
+    parser.add_argument(
+        "--no-hand-protection",
+        action="store_true",
+        help="Tắt chế độ bảo vệ bàn tay/cổ tay (Nhánh B) trên nền xám sáng studio.",
+    )
+    parser.add_argument(
+        "--remove-dark-bg",
+        action="store_true",
+        help="Tắt Keep Dark Background (buộc chạy tách nền AI cả với ảnh hũ nền đen Nhánh A).",
+    )
+    parser.add_argument(
+        "--hero-only",
+        action="store_true",
+        help="Hero Only Mode: chỉ quét và xử lý các ảnh chứa từ khóa 'hero'.",
+    )
+    parser.add_argument(
+        "--edge-smoothness",
+        type=float,
+        default=None,
+        help="Độ mịn viền khử răng cưa từ 0.0 đến 2.0 (mặc định theo config.yaml là 1.0).",
     )
     parser.add_argument(
         "--report",

@@ -71,6 +71,48 @@ background_removal:
   edge_decontamination: true
   # Ngưỡng alpha (0..255) để tính bounding box chủ thể sạch nhiễu
   alpha_threshold_bbox: 12
+  # Giới hạn cạnh lớn nhất trước khi phân loại nền, tách nền & Alpha Matting (giảm >60% RAM)
+  max_processing_dim: 1800
+  # Trần kích thước tối đa cho bước Supersampling 2x khử răng cưa Alpha
+  alpha_supersample_max_dim: 2048
+
+  # Bảo vệ bàn tay / cổ tay trên nền xám sáng studio (Nhánh 2: Union Mask + LAB/HSV Flood-Fill + Skin Tone)
+  human_hand_protection: true
+  human_seg_model: "u2net_human_seg"
+  # Nhánh 1 — true_dark_bg (điều kiện chặt để áp dụng Keep Dark Background)
+  dark_bg_min_corners: 3
+  dark_bg_corner_max_v: 65.0
+  dark_bg_border_width_ratio: 0.05
+  dark_bg_border_pixel_max_v: 75.0
+  dark_bg_border_min_fraction: 0.70
+  dark_bg_border_median_max_v: 60.0
+  # Nhánh 2 — light_gray_studio (nới lỏng cho nền xám studio hơi tối, ưu tiên 2 góc trên)
+  gray_bg_min_v: 135
+  gray_bg_max_s: 30
+  gray_bg_max_std: 18.0
+  gray_bg_max_de: 25.0
+  gray_bg_min_corners: 2
+  # Nhánh 3 — other_complex (luôn tách nền; tự gộp u2net_human_seg nếu da tay >= 5% diện tích)
+  other_complex_skin_min_ratio: 0.05
+  # Ngưỡng LAB/HSV cho Flood-fill nền xám từ các góc đạt chuẩn
+  gray_bg_lab_chroma_tol: 7.0
+  gray_bg_lab_l_tol: 18.0
+  # Sanity check Nhánh B: nếu diện tích chủ thể < 12% hoặc vỡ mảnh rời rạc -> fallback sang Flood-fill
+  branch_b_min_area_ratio: 0.12
+  # Chỉ kích hoạt cứu hộ bàn tay khi model chính giữ < 75% diện tích vùng da tay
+  hand_rescue_skin_coverage_threshold: 0.75
+  # Số pixel co vào trong (erode) cho mask cứu hộ (u2net_human_seg & flood-fill) để chống phình viền xám
+  hand_rescue_erode_px: 2
+  # Bán kính Guided Filter ép đường biên cứu hộ ôm sát mép ngón tay thật
+  hand_rescue_guided_filter_radius: 6
+
+  # Khử răng cưa & làm mượt viền Alpha (0.0 = tắt, 1.0 = mặc định, 2.0 = mượt mạnh)
+  edge_smoothness: 1.0
+  # Số pixel co mask vào trong khi áp dụng Unsharp Mask để cô lập khỏi viền ngoài
+  unsharp_edge_erode_px: 3
+
+  # Giữ nguyên nền đen gốc cho Nhánh A (ảnh hũ nền đen), chỉ chuẩn hóa 1:1 sRGB & xuất .webp/.jpg
+  keep_dark_background: true
 
 placement:
   # Kích thước đầu ra vuông 1:1 (1080, 1200, 1440...)
@@ -133,6 +175,8 @@ execution:
   # Dry-run: chỉ chạy thử N thư mục sản phẩm đầu tiên để kiểm tra chất lượng
   dry_run: false
   dry_run_folder_limit: 1
+  # Chế độ chỉ xử lý các ảnh chứa từ khóa "hero" trên toàn bộ thư mục
+  hero_only: false
   # Resume: bỏ qua các ảnh đã có đủ file đầu ra hợp lệ trong _output_web và _output_social
   resume: true
   # File báo cáo CSV (UTF-8 BOM để Excel mở chuẩn tiếng Việt)
